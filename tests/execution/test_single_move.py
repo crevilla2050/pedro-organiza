@@ -83,5 +83,57 @@ def test_collision_at_rename_boundary_does_not_overwrite(move_case, monkeypatch)
     assert target.read_bytes() == b"concurrent file"
     assert source.read_bytes() == b"disposable audio contents"
     with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT state FROM execution_journal").fetchone() == ("failure",)
+        assert conn.execute("SELECT status FROM actions").fetchone() == ("pending",)
+
+
+def test_source_replaced_after_journal_keeps_intent_unresolved(move_case, monkeypatch):
+    db, root, source, target, approval, _ = move_case
+    record = engine.record_execution_intent
+
+    def replace_after_intent(*args):
+        journal_id = record(*args)
+        source.rename(root / "original.wav")
+        source.write_bytes(b"replacement")
+        return journal_id
+
+    monkeypatch.setattr(engine, "record_execution_intent", replace_after_intent)
+    with pytest.raises(RuntimeError, match="SOURCE_PRECONDITION_CHANGED"):
+        engine.execute_single_move(db, [root], approval)
+    assert source.read_bytes() == b"replacement" and not target.exists()
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT state FROM execution_journal").fetchone() == ("intent",)
+
+
+def test_parent_relocated_after_rename_keeps_intent_unresolved(move_case, monkeypatch, tmp_path):
+    db, root, _, _, approval, _ = move_case
+    rename = engine._rename_noreplace
+    relocated = tmp_path / "relocated"
+
+    def rename_then_relocate(*args):
+        rename(*args)
+        root.rename(relocated)
+
+    monkeypatch.setattr(engine, "_rename_noreplace", rename_then_relocate)
+    with pytest.raises((RuntimeError, OSError)):
+        engine.execute_single_move(db, [root], approval)
+    assert (relocated / "destination.wav").read_bytes() == b"disposable audio contents"
+    with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT state FROM execution_journal").fetchone() == ("intent",)
         assert conn.execute("SELECT status FROM actions").fetchone() == ("pending",)
+
+
+def test_rename_succeeds_then_raises_remains_unresolved(move_case, monkeypatch):
+    db, root, source, target, approval, _ = move_case
+    rename = engine._rename_noreplace
+
+    def rename_then_raise(*args):
+        rename(*args)
+        raise OSError("injected uncertain result")
+
+    monkeypatch.setattr(engine, "_rename_noreplace", rename_then_raise)
+    with pytest.raises(OSError):
+        engine.execute_single_move(db, [root], approval)
+    assert not source.exists() and target.exists()
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT state FROM execution_journal").fetchone() == ("intent",)

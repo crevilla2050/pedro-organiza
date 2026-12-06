@@ -290,6 +290,34 @@ def _digest_fd(fd):
         digest.update(data)
 
 
+def _verify_parent_path(path, roots, held_fd):
+    current_fd, _ = open_authorized_parent(path, roots)
+    try:
+        held = os.fstat(held_fd)
+        current = os.fstat(current_fd)
+        if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
+            raise RuntimeError("DIRECTORY_LOCATION_CHANGED")
+    finally:
+        os.close(current_fd)
+
+
+def _known_unmoved(source_dir, source_name, dest_dir, dest_name, source_fd, expected):
+    """Conservatively identify a failure where the approved source remains."""
+    try:
+        source = os.stat(source_name, dir_fd=source_dir, follow_symlinks=False)
+        if (source.st_dev, source.st_ino, source.st_size, source.st_mtime_ns) != (
+            expected["device"], expected["inode"], expected["size"], expected["mtime_ns"]
+        ) or _digest_fd(source_fd) != expected["sha256"]:
+            return False
+        try:
+            destination = os.stat(dest_name, dir_fd=dest_dir, follow_symlinks=False)
+        except FileNotFoundError:
+            return True
+        return (destination.st_dev, destination.st_ino) != (source.st_dev, source.st_ino)
+    except OSError:
+        return False
+
+
 def execute_single_move(db_path, authorized_roots, approval_hash):
     """Execute one approved Linux same-filesystem MOVE; public paths remain closed."""
     if sys.platform != "linux":
@@ -320,10 +348,28 @@ def execute_single_move(db_path, authorized_roots, approval_hash):
                         if unresolved_execution_records(conn):
                             raise RuntimeError("UNRESOLVED_EXECUTION_RECORDS")
                         journal_id = record_execution_intent(conn, approval_hash, item)
-                        # Any later exception leaves durable intent for review.
-                        _rename_noreplace(source_dir, source_name, dest_dir, dest_name)
+                        try:
+                            _verify_parent_path(item["src_path"], authorized_roots, source_dir)
+                            _verify_parent_path(item["dst_path"], authorized_roots, dest_dir)
+                            current = os.stat(source_name, dir_fd=source_dir, follow_symlinks=False)
+                            if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) or _digest_fd(source_fd) != expected["sha256"]:
+                                raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
+                            _rename_noreplace(source_dir, source_name, dest_dir, dest_name)
+                        except Exception as error:
+                            # A success reported as an exception, a replacement,
+                            # or relocated parent must never be called failure.
+                            try:
+                                _verify_parent_path(item["src_path"], authorized_roots, source_dir)
+                                _verify_parent_path(item["dst_path"], authorized_roots, dest_dir)
+                                if _known_unmoved(source_dir, source_name, dest_dir, dest_name, source_fd, expected):
+                                    record_execution_outcome(conn, journal_id, "failure", str(error))
+                            except Exception:
+                                pass  # retain intent if either inspection or journal write fails
+                            raise
                         os.fsync(source_dir)
                         os.fsync(dest_dir)
+                        _verify_parent_path(item["dst_path"], authorized_roots, dest_dir)
+                        _verify_parent_path(item["src_path"], authorized_roots, source_dir)
                         target = os.stat(dest_name, dir_fd=dest_dir, follow_symlinks=False)
                         if (target.st_dev, target.st_ino, target.st_size, target.st_mtime_ns) != (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) or _digest_fd(source_fd) != expected["sha256"]:
                             raise RuntimeError("DESTINATION_VERIFICATION_FAILED")
