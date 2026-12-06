@@ -35,7 +35,7 @@ import hashlib
 import stat
 import sys
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dotenv import load_dotenv
 
 from backend.config_service import ensure_quarantine_exists
@@ -164,6 +164,57 @@ def open_authorized_parent(path, authorized_roots):
         raise
 
 
+def _create_authorized_parent(path, authorized_roots, conn, journal_id):
+    """Create destination parents only after the matching intent was committed.
+
+    The caller must hold the execution lock. Existing directories are never
+    chmodded or removed. An interrupted create leaves intent for review.
+    """
+    if conn.in_transaction:
+        raise RuntimeError("JOURNAL_NOT_COMMITTED")
+    row = conn.execute(
+        "SELECT destination, state, details FROM execution_journal WHERE id=?", (journal_id,)
+    ).fetchone()
+    if not row or row[0] != str(path) or row[1] != "intent":
+        raise RuntimeError("JOURNAL_INTENT_REQUIRED")
+    target = Path(path)
+    if not target.is_absolute() or ".." in target.parts or not target.name:
+        raise RuntimeError("INVALID_DESTINATION")
+    roots = []
+    for value in authorized_roots:
+        root = Path(value)
+        if not root.is_absolute() or root.resolve() != root or not root.is_dir():
+            raise RuntimeError("INVALID_AUTHORIZED_ROOT")
+        if target != root and target.is_relative_to(root):
+            roots.append(root)
+    if not roots:
+        raise RuntimeError("DESTINATION_OUTSIDE_AUTHORIZED_ROOTS")
+    root = max(roots, key=lambda p: len(p.parts))
+    details = json.loads(row[2]) if row[2] else {}
+    created = details.setdefault("created_directories", [])
+    current_path = root
+    fd, _ = open_authorized_parent(root / ".pedro-root", [root])
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        for component in target.relative_to(root).parts[:-1]:
+            current_path = current_path / component
+            try:
+                child = os.open(component, flags, dir_fd=fd)
+            except FileNotFoundError:
+                os.mkdir(component, 0o755, dir_fd=fd)
+                os.fsync(fd)
+                created.append(str(current_path))
+                conn.execute("UPDATE execution_journal SET details=?, updated_at=? WHERE id=? AND state='intent'", (json.dumps(details), utcnow(), journal_id))
+                conn.commit()
+                child = os.open(component, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd, target.name
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def create_execution_journal(conn):
     """Explicitly install journal infrastructure into a caller-approved DB."""
     conn.execute("""CREATE TABLE execution_journal (
@@ -212,6 +263,18 @@ def record_execution_outcome(conn, journal_id, state, details=None):
         raise RuntimeError("JOURNAL_REQUIRES_CLEAN_TRANSACTION")
     conn.execute("PRAGMA synchronous=FULL")
     try:
+        old = conn.execute("SELECT details FROM execution_journal WHERE id=? AND state='intent'", (journal_id,)).fetchone()
+        if old and old[0] and details:
+            try:
+                prior = json.loads(old[0])
+            except (ValueError, TypeError):
+                prior = {"previous_details": old[0]}
+            if not isinstance(prior, dict):
+                prior = {"previous_details": prior}
+            prior["outcome_details"] = details
+            details = json.dumps(prior)
+        elif old and old[0] and details is None:
+            details = old[0]
         cursor = conn.execute(
             "UPDATE execution_journal SET state=?, details=?, updated_at=? "
             "WHERE id=? AND state='intent'",
@@ -219,6 +282,22 @@ def record_execution_outcome(conn, journal_id, state, details=None):
         )
         if cursor.rowcount != 1:
             raise RuntimeError("JOURNAL_OUTCOME_NOT_PENDING")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def record_precondition_rejection(conn, plan_hash, item, error):
+    """Persist a rejection without creating physical execution intent."""
+    if conn.in_transaction:
+        raise RuntimeError("JOURNAL_REQUIRES_CLEAN_TRANSACTION")
+    conn.execute("PRAGMA synchronous=FULL")
+    try:
+        conn.execute(
+            "INSERT INTO execution_journal (plan_hash, action_id, operation, state, source, destination, source_precondition, updated_at, details) VALUES (?, ?, ?, 'failure', ?, ?, ?, ?, ?)",
+            (plan_hash, item["id"], item["action"], item["src_path"], item.get("dst_path"), json.dumps(item["source_precondition"], sort_keys=True), utcnow(), json.dumps({"phase": "precondition_rejected", "error": str(error)})),
+        )
         conn.commit()
     except Exception:
         conn.rollback()
@@ -371,11 +450,11 @@ def _same_filesystem(source_stat, dest_dir):
     return source_stat.st_dev == os.fstat(dest_dir).st_dev
 
 
-def execute_single_move(db_path, authorized_roots, approval_hash):
-    """Execute one approved Linux MOVE; public paths remain closed."""
+def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal_id=None, temp_name=None):
+    """Execute an already-authorized action while the caller holds the lock."""
     if sys.platform != "linux":
         raise RuntimeError("UNSUPPORTED_PLATFORM")
-    with locked_authorized_plan(db_path, authorized_roots, approval_hash) as result:
+    with nullcontext({"plan": {"actions": [item]}}) as result:
         actions = result["plan"]["actions"]
         if len(actions) != 1 or actions[0]["action"] != "move":
             raise RuntimeError("SINGLE_MOVE_REQUIRED")
@@ -391,17 +470,19 @@ def execute_single_move(db_path, authorized_roots, approval_hash):
                     if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (expected["device"], expected["inode"], expected["size"], expected["mtime_ns"]) or _digest_fd(source_fd) != expected["sha256"]:
                         raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
                     cross_device = not _same_filesystem(st, dest_dir)
-                    temp_name = f".pedro-move-{uuid.uuid4().hex}.tmp" if cross_device else None
+                    temp_name = (temp_name or f".pedro-move-{uuid.uuid4().hex}.tmp") if cross_device else None
                     current = os.stat(source_name, dir_fd=source_dir, follow_symlinks=False)
                     if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns):
                         raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
                     with sqlite3.connect(Path(db_path).as_uri() + "?mode=rw", uri=True) as conn:
                         conn.execute("PRAGMA foreign_keys=ON")
                         validate_execution_schema(conn)
-                        if unresolved_execution_records(conn):
+                        unresolved = unresolved_execution_records(conn)
+                        if unresolved and not (journal_id is not None and len(unresolved) == 1 and unresolved[0][0] == journal_id):
                             raise RuntimeError("UNRESOLVED_EXECUTION_RECORDS")
                         details = json.dumps({"temporary_path": str(Path(item["dst_path"]).parent / temp_name)}) if temp_name else None
-                        journal_id = record_execution_intent(conn, approval_hash, item, details) if details else record_execution_intent(conn, approval_hash, item)
+                        if journal_id is None:
+                            journal_id = record_execution_intent(conn, approval_hash, item, details) if details else record_execution_intent(conn, approval_hash, item)
                         try:
                             _verify_parent_path(item["src_path"], authorized_roots, source_dir)
                             _verify_parent_path(item["dst_path"], authorized_roots, dest_dir)
@@ -451,6 +532,79 @@ def execute_single_move(db_path, authorized_roots, approval_hash):
                 os.close(dest_dir)
         finally:
             os.close(source_dir)
+
+
+def execute_single_move(db_path, authorized_roots, approval_hash):
+    with locked_authorized_plan(db_path, authorized_roots, approval_hash) as result:
+        actions = result["plan"]["actions"]
+        if len(actions) != 1 or actions[0]["action"] != "move":
+            raise RuntimeError("SINGLE_MOVE_REQUIRED")
+        return _execute_locked_move(db_path, authorized_roots, approval_hash, actions[0])
+
+
+def execute_move_batch(db_path, authorized_roots, approval_hash):
+    """Execute one approved plan under one lock, stopping at first failure."""
+    if sys.platform != "linux":
+        raise RuntimeError("UNSUPPORTED_PLATFORM")
+    with locked_authorized_plan(db_path, authorized_roots, approval_hash) as plan:
+        items = plan["plan"]["actions"]
+        summary = {"successful": [], "failed": [], "unresolved": [], "unattempted": []}
+        for index, item in enumerate(items):
+            journal_id = None
+            preconditions_passed = False
+            try:
+                # Check the approved row and source immediately before intent.
+                with sqlite3.connect(Path(db_path).as_uri() + "?mode=rw", uri=True) as conn:
+                    conn.execute("PRAGMA foreign_keys=ON")
+                    validate_execution_schema(conn)
+                    row = conn.execute("SELECT file_id, action, src_path, dst_path, status FROM actions WHERE id=?", (item["id"],)).fetchone()
+                    if row != (item["file_id"], item["action"], item["src_path"], item["dst_path"], "pending"):
+                        raise RuntimeError("ACTION_PRECONDITION_CHANGED")
+                    file_row = conn.execute("SELECT original_path, lifecycle_state FROM files WHERE id=?", (item["file_id"],)).fetchone()
+                    if not file_row or file_row[0] != item["src_path"] or file_row[1] in (None, "applied", "locked", "error"):
+                        raise RuntimeError("FILE_PRECONDITION_CHANGED")
+                    source = Path(item["src_path"])
+                    st = source.stat()
+                    expected = item["source_precondition"]
+                    if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (expected["device"], expected["inode"], expected["size"], expected["mtime_ns"]):
+                        raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
+                    with source.open("rb") as stream:
+                        digest = hashlib.sha256()
+                        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                            digest.update(chunk)
+                        if digest.hexdigest() != expected["sha256"]:
+                            raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
+                    preconditions_passed = True
+                    temp_name = f".pedro-move-{uuid.uuid4().hex}.tmp"
+                    details = json.dumps({"temporary_path": str(Path(item["dst_path"]).parent / temp_name), "destination_parent": str(Path(item["dst_path"]).parent)})
+                    journal_id = record_execution_intent(conn, approval_hash, item, details)
+                    fd, _ = _create_authorized_parent(item["dst_path"], authorized_roots, conn, journal_id)
+                    os.close(fd)
+                _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal_id, temp_name)
+                summary["successful"].append(item["id"])
+            except Exception as error:
+                state = None
+                if journal_id is not None:
+                    with sqlite3.connect(Path(db_path).as_uri() + "?mode=ro", uri=True) as conn:
+                        row = conn.execute("SELECT state FROM execution_journal WHERE id=?", (journal_id,)).fetchone()
+                        state = row[0] if row else None
+                elif not preconditions_passed:
+                    try:
+                        with sqlite3.connect(Path(db_path).as_uri() + "?mode=rw", uri=True) as conn:
+                            record_precondition_rejection(conn, approval_hash, item, error)
+                    except Exception as audit_error:
+                        summary["unresolved"].append({"action_id": item["id"], "error": f"AUDIT_WRITE_FAILED: {audit_error}; original: {error}"})
+                        summary["unattempted"] = [a["id"] for a in items[index + 1:]]
+                        break
+                else:
+                    summary["unresolved"].append({"action_id": item["id"], "error": f"INTENT_WRITE_FAILED: {error}"})
+                    summary["unattempted"] = [a["id"] for a in items[index + 1:]]
+                    break
+                bucket = "unresolved" if journal_id is not None and state != "failure" else "failed"
+                summary[bucket].append({"action_id": item["id"], "error": str(error)})
+                summary["unattempted"] = [a["id"] for a in items[index + 1:]]
+                break
+        return summary
 
 def ensure_parent(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
