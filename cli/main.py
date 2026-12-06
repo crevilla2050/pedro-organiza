@@ -4,6 +4,7 @@ import argparse
 import sqlite3
 import os
 import json
+import sys
 
 from backend.i18n.messages import msg
 from cli.genres import register_genres_commands, handle_genres
@@ -197,6 +198,8 @@ def main():
         action="store_true",
         help="Simulate execution without modifying files"
     )
+    apply_parser.add_argument("--root", action="append", default=[], help="Authorized absolute source or destination root (repeatable)")
+    apply_parser.add_argument("--approve-hash", help="Execute the exact plan identified by this preview hash")
 
     apply_parser.add_argument(
         "--limit",
@@ -240,6 +243,40 @@ def main():
 
     # ---------------- Parse args ----------------
     args = parser.parse_args()
+    if args.command == "apply":
+        from pathlib import Path
+        from backend.execute_actions import execute_move_batch, validate_execution_schema, unresolved_execution_records
+        from backend.preview_service import build_execution_plan
+
+        try:
+            if args.delete_permanent or args.confirm_permanent or args.normalize_art or args.trash_root or args.create_trash_root or args.limit:
+                raise RuntimeError("UNSUPPORTED_APPLY_OPTION")
+            if args.approve_hash is not None and not args.approve_hash:
+                raise RuntimeError("APPROVAL_REQUIRED")
+            if args.dry_run and args.approve_hash is not None:
+                raise RuntimeError("DRY_RUN_CANNOT_EXECUTE")
+            db_path = get_active_db()
+            if not db_path or not Path(db_path).is_absolute() or not Path(db_path).is_file():
+                raise RuntimeError("ACTIVE_DB_NOT_FOUND")
+            with sqlite3.connect(Path(db_path).as_uri() + "?mode=ro", uri=True) as conn:
+                conn.execute("PRAGMA foreign_keys=ON")
+                validate_execution_schema(conn)
+                if unresolved_execution_records(conn):
+                    raise RuntimeError("UNRESOLVED_EXECUTION_RECORDS")
+            preview = build_execution_plan(db_path, args.root)
+            actions = preview["plan"]["actions"]
+            if any(action["action"] != "move" for action in actions):
+                raise RuntimeError("UNSUPPORTED_ACTION")
+            if args.approve_hash is None:
+                print(json.dumps({"mode": "preview", "plan_hash": preview["plan_hash"], "move_count": len(actions), "actions": actions}, indent=2))
+                return 0
+            result = execute_move_batch(db_path, args.root, args.approve_hash)
+            result["counts"] = {key: len(result[key]) for key in ("successful", "failed", "unresolved", "unattempted")}
+            print(json.dumps(result, indent=2))
+            return 1 if result["failed"] or result["unresolved"] or result["unattempted"] else 0
+        except (RuntimeError, OSError, sqlite3.Error, ValueError) as error:
+            print(json.dumps({"error": str(error)}), file=sys.stderr)
+            return 2
     if args.command == "version":
         print(importlib.metadata.version("pedro-organiza"))
         return
@@ -563,4 +600,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
