@@ -69,8 +69,6 @@ music-ui/legacy/
 *.log
 mypy.ini
 pytest.ini
-music-ui/package-lock.json
-music-ui/package.json
 presets/car_usb.json
 tests/adversarial.json
 tests/groups.json
