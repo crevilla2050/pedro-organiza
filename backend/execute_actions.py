@@ -339,6 +339,10 @@ def locked_authorized_plan(db_path, authorized_roots, approval_hash, limit=None,
                     (item["file_id"],),
                 ).fetchone()
                 excluded = (None, "locked", "error") if export_preset is not None else (None, "applied", "locked", "error")
+                if item["action"] == "delete" and row and row[1] == "applied":
+                    marked = conn.execute("SELECT mark_delete FROM files WHERE id=?", (item["file_id"],)).fetchone()
+                    if marked and marked[0] == 1:
+                        excluded = (None, "locked", "error")
                 if not row or row[0] != item["src_path"] or row[1] in excluded:
                     raise RuntimeError("FILE_PRECONDITION_CHANGED")
             if not hmac.compare_digest(result["plan_hash"], approval_hash):
@@ -537,7 +541,7 @@ def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal
                         now = utcnow()
                         with conn:
                             expected_status = "export_pending" if item.get("export_action") else "pending"
-                            a = conn.execute("UPDATE actions SET status='applied', applied_at=? WHERE id=? AND status=? AND src_path=? AND dst_path=?", (now, item["id"], expected_status, item["src_path"], item["dst_path"]))
+                            a = conn.execute("UPDATE actions SET status='applied', applied_at=?, dst_path=? WHERE id=? AND status=? AND src_path=? AND dst_path IS ?", (now, item["dst_path"], item["id"], expected_status, item["src_path"], item.get("stored_dst_path", item["dst_path"])))
                             if item["action"] == "copy":
                                 file_ok = conn.execute("SELECT 1 FROM files WHERE id=? AND original_path=?", (item["file_id"], item["src_path"])).fetchone() is not None
                             else:
@@ -622,10 +626,14 @@ def execute_move_batch(db_path, authorized_roots, approval_hash, archive_root=No
                     validate_execution_schema(conn)
                     if export_preset is None:
                         row = conn.execute("SELECT file_id, action, src_path, dst_path, status FROM actions WHERE id=?", (item["id"],)).fetchone()
-                        if row != (item["file_id"], item["action"], item["src_path"], item["dst_path"], "pending"):
+                        if row != (item["file_id"], item["action"], item["src_path"], item.get("stored_dst_path", item["dst_path"]), "pending"):
                             raise RuntimeError("ACTION_PRECONDITION_CHANGED")
                     file_row = conn.execute("SELECT original_path, lifecycle_state FROM files WHERE id=?", (item["file_id"],)).fetchone()
                     excluded = (None, "locked", "error") if export_preset is not None else (None, "applied", "locked", "error")
+                    if item["action"] == "delete" and file_row and file_row[1] == "applied":
+                        marked = conn.execute("SELECT mark_delete FROM files WHERE id=?", (item["file_id"],)).fetchone()
+                        if marked and marked[0] == 1:
+                            excluded = (None, "locked", "error")
                     if not file_row or file_row[0] != item["src_path"] or file_row[1] in excluded:
                         raise RuntimeError("FILE_PRECONDITION_CHANGED")
                     if item["action"] == "delete":

@@ -6,7 +6,7 @@ import ApplyPendingBar from "./ApplyPendingBar";
 import FilterBar from "./FilterBar";
 import BulkSelectionToolbar from "./BulkSelectionToolbar";
 
-const API_BASE = "http://127.0.0.1:8000";
+const API_BASE = import.meta.env.VITE_API_BASE || "http://127.0.0.1:8000";
 
 export default function FileTable({
   files,
@@ -431,16 +431,28 @@ export default function FileTable({
                                     ? Boolean(edit.mark_delete)
                                     : Boolean(row.mark_delete)
                                 }
-                                onChange={(e) =>
-                                  updateEdit(
-                                    row.id,
-                                    "mark_delete",
-                                    e.target.checked ? 1 : 0
-                                  )
-                                }
+                                onChange={(e) => setEdits((prev) => {
+                                  const edit = { ...prev[row.id], mark_delete: e.target.checked ? 1 : 0 };
+                                  if (!e.target.checked) delete edit.delete_mode;
+                                  return { ...prev, [row.id]: edit };
+                                })}
                               />
                               {t("MARK_FOR_DELETION")}
                             </label>
+                            {(edit.mark_delete ?? row.mark_delete) ? (
+                              <label>Removal method
+                                <select
+                                  value={edit.delete_mode ?? row.delete_mode ?? "quarantine"}
+                                  onChange={(e) => setEdits((prev) => ({
+                                    ...prev,
+                                    [row.id]: { ...prev[row.id], mark_delete: 1, delete_mode: e.target.value },
+                                  }))}
+                                >
+                                  <option value="quarantine">Quarantine (default)</option>
+                                  <option value="permanent">Permanent deletion</option>
+                                </select>
+                              </label>
+                            ) : null}
 
                             {/* IS COMPILATION */}
                             <label className="checkbox-field">

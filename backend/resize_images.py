@@ -64,6 +64,9 @@ def normalize_image(
     - No upscaling by default
     """
 
+    if not return_bytes:
+        raise RuntimeError("ARTWORK_WRITING_DISABLED_USE_EXECUTION_AUTHORITY")
+
     try:
         with Image.open(src_path) as img:
             # Apply EXIF transpose to fix orientation and remove EXIF

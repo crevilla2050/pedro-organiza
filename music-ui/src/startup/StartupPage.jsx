@@ -11,7 +11,7 @@ import ReviewStep from "./steps/ReviewStep";
 import ScanStep from "./steps/ScanStep";
 import DoneStep from "./steps/DoneStep";
 
-const API_BASE = "http://127.0.0.1:8000";
+const API_BASE = import.meta.env.VITE_API_BASE || "http://127.0.0.1:8000";
 
 const STEP_WELCOME = 0;
 const STEP_IMPORT_DB = 1;

@@ -14,7 +14,7 @@ import GenresPanel from "./components/GenresPanel";
 import { t } from "./i18n";
 import pedroLogo from "./assets/logo.png";
 
-const API_BASE = "http://127.0.0.1:8000";
+const API_BASE = import.meta.env.VITE_API_BASE || "http://127.0.0.1:8000";
 
 export default function App() {
   /* ===================== STARTUP ===================== */
@@ -205,6 +205,7 @@ export default function App() {
 
         {/* MAIN CONTENT */}
         <main className="main-content" style={{ flex: 1, minWidth: 0 }}>
+          <button type="button" onClick={() => setPhase("apply")}>Review operations / export</button>
           <FileTable
             files={files}
             loading={loading}

@@ -526,20 +526,12 @@ def inspect_target_dir(src: str, dst: str) -> Dict[str, Any]:
         result["warnings"].append("SOURCE_INSIDE_TARGET")
         return result
 
-    # ---------- Writability check ----------
-    try:
-        test_dir = dst_p if dst_p.exists() else dst_p.parent
-        test_file = test_dir / ".pedro_write_test.tmp"
-
-        with open(test_file, "w") as f:
-            f.write("test")
-
-        test_file.unlink()
-
-        result["is_writable"] = True
-    except Exception:
+    # Advisory only: inspection must not overwrite or remove a user file.
+    test_dir = dst_p if dst_p.exists() else dst_p.parent
+    if not os.access(test_dir, os.W_OK | os.X_OK):
         result["warnings"].append("TARGET_NOT_WRITABLE")
         return result
+    result["is_writable"] = True
 
     # ---------- Emptiness check (warning only) ----------
     try:

@@ -17,7 +17,7 @@ function AliasClusterList() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    fetch("http://127.0.0.1:8000/aliases/clusters")
+    fetch(`${import.meta.env.VITE_API_BASE || "http://127.0.0.1:8000"}/aliases/clusters`)
       .then(res => res.json())
       .then(data => {
         setClusters(data);

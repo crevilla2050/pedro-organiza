@@ -68,6 +68,7 @@ def embed_mp3(audio_path: Path, image_bytes: bytes):
     The function removes existing APIC frames before adding the new one to
     avoid duplicated artwork. It saves using ID3v2.3 for broad compatibility.
     """
+    raise RuntimeError("ARTWORK_WRITING_DISABLED_USE_EXECUTION_AUTHORITY")
     audio = ID3(audio_path)
     audio.delall("APIC")
     audio.add(APIC(
@@ -85,6 +86,7 @@ def embed_flac(audio_path: Path, image_bytes: bytes):
 
     We clear existing pictures and add a single picture of type 3 (cover).
     """
+    raise RuntimeError("ARTWORK_WRITING_DISABLED_USE_EXECUTION_AUTHORITY")
     audio = FLAC(audio_path)
     pic = Picture()
     pic.type = 3
@@ -100,6 +102,7 @@ def embed_m4a(audio_path: Path, image_bytes: bytes):
 
     `MP4Cover.FORMAT_JPEG` is used so most players will recognize the image.
     """
+    raise RuntimeError("ARTWORK_WRITING_DISABLED_USE_EXECUTION_AUTHORITY")
     audio = MP4(audio_path)
     audio["covr"] = [
         MP4Cover(image_bytes, imageformat=MP4Cover.FORMAT_JPEG)
@@ -166,6 +169,9 @@ def main():
 
     args = parser.parse_args()
 
+    if not args.dry_run:
+        raise SystemExit("ARTWORK_WRITING_DISABLED_USE_EXECUTION_AUTHORITY")
+
     # Require at least one action: embed the image or copy it next to files.
     if not args.embed and not args.copy_to_folder:
         print(msg("ERROR_NOTHING_TO_DO"))
@@ -216,16 +222,13 @@ def main():
     # success. We reuse the same normalized bytes for all target files.
     normalized_image_path = image_path.with_suffix(".normalized.jpg")
 
-    processed = normalize_image(
-        src_path=image_path,
-        dst_path=normalized_image_path
-    )
+    processed = normalize_image(src_path=image_path, return_bytes=True)
 
     if not processed:
         print(msg("ERROR_IMAGE_INVALID"))
         sys.exit(1)
 
-    image_bytes = read_image_bytes(normalized_image_path)
+    image_bytes = processed
 
     for row in rows:
         audio_path = Path(row["original_path"])

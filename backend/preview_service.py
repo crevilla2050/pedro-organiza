@@ -64,6 +64,8 @@ def build_execution_plan(db_path, authorized_roots, limit=None, archive_root=Non
             raise RuntimeError("OPERATION_ROOT_REQUIRED")
         if action != "delete" or mode == "quarantine":
             raw_dst = row["dst_path"]
+            if not raw_dst and mode == "quarantine":
+                raw_dst = str(Path(role_roots["quarantine"]) / f"{row['file_id']}-{source.name}")
             if not raw_dst:
                 raise RuntimeError("INVALID_DESTINATION")
             dst = Path(raw_dst)
@@ -87,6 +89,9 @@ def build_execution_plan(db_path, authorized_roots, limit=None, archive_root=Non
         item = dict(row)
         if action == "delete":
             item["delete_mode"] = mode
+            if mode == "quarantine" and not item["dst_path"]:
+                item["stored_dst_path"] = None
+                item["dst_path"] = raw_dst
         item["source_precondition"] = {"device": st.st_dev, "inode": st.st_ino, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest.hexdigest()}
         items.append(item)
     plan = {"database": str(db.resolve()), "authorized_roots": sorted(set(roots)), "operation_roots": role_roots, "actions": items}

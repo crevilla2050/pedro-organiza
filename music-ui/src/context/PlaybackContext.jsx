@@ -37,7 +37,7 @@ export function PlaybackProvider({ children }) {
     }
 
     audioRef.current.src =
-      `http://127.0.0.1:8000/audio/${currentTrackId}`;
+      `${import.meta.env.VITE_API_BASE || "http://127.0.0.1:8000"}/audio/${currentTrackId}`;
 
     if (playing) {
       audioRef.current.play().catch(() => {});

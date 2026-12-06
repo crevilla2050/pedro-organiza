@@ -24,6 +24,7 @@ import sqlite3
 import json
 from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -193,6 +194,7 @@ class FileUpdatePayload(BaseModel):
     composer: Optional[str] = None
     is_compilation: Optional[bool] = None
     mark_delete: Optional[bool] = None
+    delete_mode: Optional[Literal["quarantine", "permanent"]] = None
 
 
 class BulkUpdatePayload(BaseModel):
@@ -279,6 +281,65 @@ class PlanActionsRequest(BaseModel):
     file_ids: List[int]
     delete_mode: Literal["quarantine", "permanent"] = "quarantine"
 
+
+class ExecutionRequest(BaseModel):
+    roots: List[str]
+    archive_root: Optional[str] = None
+    quarantine_root: Optional[str] = None
+    export_preset: Optional[str] = None
+    approval_hash: Optional[str] = None
+    delete_authorization: Optional[str] = None
+    delete_confirmation: Optional[str] = None
+
+
+def _validate_execution_origin(request: Request):
+    origin = request.headers.get("origin")
+    if origin:
+        parsed = urlsplit(origin)
+        if parsed.scheme != "http" or parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+            raise HTTPException(status_code=403, detail="UNTRUSTED_ORIGIN")
+
+
+@app.post("/execution/preview")
+def execution_preview(payload: ExecutionRequest, request: Request):
+    from pathlib import Path
+    from backend.execute_actions import validate_execution_schema, unresolved_execution_records
+    from backend.preview_service import build_execution_plan
+    from backend.export_preview import build_export_execution_plan
+    _validate_execution_origin(request)
+    try:
+        db = Path(get_active_db_path())
+        if not db.is_absolute() or not db.is_file():
+            raise RuntimeError("ACTIVE_DB_NOT_FOUND")
+        with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
+            conn.execute("PRAGMA foreign_keys=ON")
+            validate_execution_schema(conn)
+            if unresolved_execution_records(conn):
+                raise RuntimeError("UNRESOLVED_EXECUTION_RECORDS")
+        if payload.export_preset:
+            return build_export_execution_plan(db, payload.export_preset, payload.roots)
+        return build_execution_plan(db, payload.roots, archive_root=payload.archive_root, quarantine_root=payload.quarantine_root)
+    except (RuntimeError, ValueError, OSError, sqlite3.Error) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/execution/apply")
+def execution_apply(payload: ExecutionRequest, request: Request):
+    from backend.execute_actions import execute_move_batch
+    if not payload.approval_hash:
+        raise HTTPException(status_code=400, detail="APPROVAL_REQUIRED")
+    _validate_execution_origin(request)
+    try:
+        preview = execution_preview(payload, request)
+        if any(a.get("delete_mode") == "permanent" for a in preview["plan"]["actions"]):
+            if payload.delete_authorization != payload.approval_hash or payload.delete_confirmation != "DELETE":
+                raise RuntimeError("PERMANENT_DELETE_AUTHORIZATION_REQUIRED")
+        result = execute_move_batch(get_active_db_path(), payload.roots, payload.approval_hash, archive_root=payload.archive_root, quarantine_root=payload.quarantine_root, permanent_approval=payload.delete_authorization, export_preset=payload.export_preset)
+        result["counts"] = {key: len(result[key]) for key in ("successful", "failed", "unresolved", "unattempted")}
+        return result
+    except (RuntimeError, ValueError, OSError, sqlite3.Error) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
 # ===================== CONSTANTS =====================
 
 EDITABLE_FIELDS = {
@@ -293,6 +354,7 @@ EDITABLE_FIELDS = {
     "composer",
     "is_compilation",
     "mark_delete",
+    "delete_mode",
 }
 
 # ===================== STARTUP: VERIFY  CONFIG AND DB =====================
@@ -308,10 +370,6 @@ def patch_config(patch: dict):
     updated = deep_merge(cfg, patch)
 
     save_config(updated)
-
-    # important — auto-create quarantine if changed
-    if "paths" in patch and "quarantine_path" in patch["paths"]:
-        ensure_quarantine_exists()
 
     return updated
 
@@ -475,7 +533,9 @@ def list_files(
             artist,
             album_artist,
             album,
-            title
+            title,
+            mark_delete,
+            delete_mode
         FROM files
         WHERE {where}
         ORDER BY id
@@ -739,7 +799,9 @@ def search_files(
             artist,
             album_artist,
             album,
-            title
+            title,
+            mark_delete,
+            delete_mode
         FROM files
         {where_sql}
         ORDER BY {field} COLLATE NOCASE
@@ -786,13 +848,37 @@ def get_genres(
 # ===================== SINGLE FILE =====================
 # (UNCHANGED FROM YOUR VERSION)
 
-@app.patch("/files/{file_id}")
+def set_deletion_intent(conn, file_id, marked, mode=None):
+    """Persist operator intent only; never touch the music filesystem."""
+    row = conn.execute("SELECT original_path, delete_mode FROM files WHERE id=?", (file_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="FILE_NOT_FOUND")
+    pending = conn.execute("SELECT id, action FROM actions WHERE file_id=? AND status='pending'", (file_id,)).fetchall()
+    deletions = [action for action in pending if action[1] == "delete"]
+    if marked:
+        if len(deletions) > 1 or any(action[1] != "delete" for action in pending):
+            raise HTTPException(status_code=409, detail="CONFLICTING_PENDING_ACTION")
+        if not deletions:
+            conn.execute("INSERT INTO actions (file_id, action, src_path, dst_path, status, created_at) VALUES (?, 'delete', ?, NULL, 'pending', ?)", (file_id, row[0], utcnow()))
+        selected_mode = mode or (row[1] if deletions else "quarantine") or "quarantine"
+        conn.execute("UPDATE files SET mark_delete=1, delete_mode=? WHERE id=?", (selected_mode, file_id))
+    else:
+        if len(deletions) > 1:
+            raise HTTPException(status_code=409, detail="DUPLICATE_DELETE_ACTIONS")
+        conn.execute("UPDATE actions SET status='cancelled' WHERE file_id=? AND action='delete' AND status='pending'", (file_id,))
+        conn.execute("UPDATE files SET mark_delete=0 WHERE id=?", (file_id,))
+
+
+@app.patch("/files/{file_id:int}")
 def update_file(
     file_id: int,
     payload: FileUpdatePayload,
     conn: sqlite3.Connection = Depends(get_db),
 ):
     data = payload.dict(exclude_unset=True)
+
+    if "delete_mode" in data and (data.get("mark_delete") is not True or data["delete_mode"] not in ("quarantine", "permanent")):
+        raise HTTPException(status_code=400, detail="DELETE_MODE_REQUIRES_MARK")
 
     if not data:
         return {"status": "ok", "updated": 0}
@@ -823,8 +909,15 @@ def update_file(
     """
     
     cur = conn.cursor()
-    cur.execute(sql, params)
-    conn.commit()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if "mark_delete" in data:
+            set_deletion_intent(conn, file_id, bool(data["mark_delete"]), data.get("delete_mode"))
+        cur.execute(sql, params)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
     if cur.rowcount == 0:
         #conn.close()
@@ -841,6 +934,9 @@ def bulk_update_files(
 
     ids = payload.ids
     fields_data = payload.fields
+
+    if "delete_mode" in fields_data and (fields_data.get("mark_delete") not in (True, 1) or fields_data["delete_mode"] not in ("quarantine", "permanent")):
+        raise HTTPException(status_code=400, detail="DELETE_MODE_REQUIRES_MARK")
 
     if not ids:
         raise HTTPException(status_code=400, detail="NO_IDS_PROVIDED")
@@ -876,8 +972,16 @@ def bulk_update_files(
 
     
     cur = conn.cursor()
-    cur.execute(sql, params)
-    conn.commit()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if "mark_delete" in fields_data:
+            for file_id in set(ids):
+                set_deletion_intent(conn, file_id, bool(fields_data["mark_delete"]), fields_data.get("delete_mode"))
+        cur.execute(sql, params)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     updated = cur.rowcount
 
     return {
@@ -1457,28 +1561,18 @@ def build_apply_plan(candidates: List[sqlite3.Row]) -> List[ApplyFileResult]:
     return plan
 
 @app.post("/actions/plan")
-def plan_actions(req: PlanActionsRequest):
+def plan_actions(req: PlanActionsRequest, conn: sqlite3.Connection = Depends(get_db)):
     if not req.file_ids:
         raise HTTPException(status_code=400, detail="No file ids")
 
-    conn = get_db()  # your existing generator
-    cur = conn.cursor()
-
-    # Plan deletes
-    cur.execute(
-        f"""
-        UPDATE files
-        SET
-            action = 'delete',
-            delete_mode = ?,
-            lifecycle_state = 'pending',
-            last_update = CURRENT_TIMESTAMP
-        WHERE id IN ({",".join("?" * len(req.file_ids))})
-        """,
-        [req.delete_mode, *req.file_ids],
-    )
-
-    conn.commit()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for file_id in set(req.file_ids):
+            set_deletion_intent(conn, file_id, True, req.delete_mode)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
     return {
         "planned": len(req.file_ids),

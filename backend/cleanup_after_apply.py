@@ -134,6 +134,7 @@ def plan_cleanup_actions(db_path: Path, directories):
 
 def execute_cleanup(db_path: Path):
     """Execute pending delete_dir actions safely."""
+    raise RuntimeError("DIRECTORY_CLEANUP_DISABLED_USE_EXECUTION_AUTHORITY")
     conn = sqlite3.connect(db_path)
     c = conn.cursor()
 
@@ -192,6 +193,9 @@ def main():
 
     if args.apply and args.dry_run:
         raise SystemExit(MSG_MODE_CONFLICT)
+
+    if args.apply:
+        raise SystemExit("DIRECTORY_CLEANUP_DISABLED_USE_EXECUTION_AUTHORITY")
 
     db_path = Path(args.db)
     target = Path(args.target)
