@@ -118,6 +118,9 @@ assert conn.execute('select action,status from actions where id=10').fetchone()[
 try: api.update_file(2,api.FileUpdatePayload(mark_delete=True),conn); raise AssertionError('conflict accepted')
 except HTTPException as e: assert e.detail=='CONFLICTING_PENDING_ACTION'
 assert conn.execute('select mark_delete from files where id=2').fetchone()[0]==0
+conn.execute('update actions set status="export_pending" where id=10'); conn.commit()
+try: api.update_file(2,api.FileUpdatePayload(mark_delete=True),conn); raise AssertionError('unresolved export conflict accepted')
+except HTTPException as e: assert e.detail=='CONFLICTING_PENDING_ACTION'
 conn.execute('update actions set status="cancelled" where id=10'); conn.commit()
 p=api.ExecutionRequest(roots=[sys.argv[2],sys.argv[3]],quarantine_root=sys.argv[3])
 old=api.execution_preview(p,r)['plan_hash']

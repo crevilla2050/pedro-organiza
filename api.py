@@ -853,7 +853,7 @@ def set_deletion_intent(conn, file_id, marked, mode=None):
     row = conn.execute("SELECT original_path, delete_mode FROM files WHERE id=?", (file_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="FILE_NOT_FOUND")
-    pending = conn.execute("SELECT id, action FROM actions WHERE file_id=? AND status='pending'", (file_id,)).fetchall()
+    pending = conn.execute("SELECT id, action FROM actions WHERE file_id=? AND status IN ('pending','export_pending')", (file_id,)).fetchall()
     deletions = [action for action in pending if action[1] == "delete"]
     if marked:
         if len(deletions) > 1 or any(action[1] != "delete" for action in pending):
