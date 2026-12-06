@@ -30,6 +30,11 @@ from datetime import datetime, timezone
 import os
 import json
 import hmac
+import ctypes
+import hashlib
+import stat
+import sys
+from contextlib import contextmanager
 from dotenv import load_dotenv
 
 from backend.config_service import ensure_quarantine_exists
@@ -120,6 +125,44 @@ def validate_execution_schema(conn):
         raise RuntimeError("FOREIGN_KEYS_DISABLED")
 
 
+def open_authorized_parent(path, authorized_roots):
+    """Open an existing parent by walking from a root without symlinks.
+
+    Returns an owned directory descriptor and a basename. This operation is
+    POSIX-specific and intentionally fails closed when required flags or
+    dir-fd support are unavailable. Callers must close the descriptor.
+    """
+    if not all(hasattr(os, flag) for flag in ("O_DIRECTORY", "O_NOFOLLOW")):
+        raise RuntimeError("SAFE_DIRECTORY_HANDLES_UNSUPPORTED")
+    target = Path(path)
+    if not target.is_absolute() or ".." in target.parts or not target.name:
+        raise RuntimeError("INVALID_DESTINATION")
+    roots = []
+    for value in authorized_roots:
+        root = Path(value)
+        if not root.is_absolute() or root.resolve() != root or not root.is_dir():
+            raise RuntimeError("INVALID_AUTHORIZED_ROOT")
+        if target != root and target.is_relative_to(root):
+            roots.append(root)
+    if not roots:
+        raise RuntimeError("DESTINATION_OUTSIDE_AUTHORIZED_ROOTS")
+    root = max(roots, key=lambda p: len(p.parts))
+    # Walk from the filesystem root too: opening a root by its full path
+    # alone would follow a symlink substituted into one of its ancestors.
+    components = root.parts[1:] + target.relative_to(root).parts[:-1]
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(root.anchor, flags)
+    try:
+        for component in components:
+            child = os.open(component, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd, target.name
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def create_execution_journal(conn):
     """Explicitly install journal infrastructure into a caller-approved DB."""
     conn.execute("""CREATE TABLE execution_journal (
@@ -181,12 +224,9 @@ def record_execution_outcome(conn, journal_id, state, details=None):
         raise
 
 
-def authorize_plan(db_path, authorized_roots, approval_hash, limit=None):
-    """Revalidate a preview while exclusively locked; never mutate files.
-
-    The returned snapshot is informational once the lock is released. A
-    future executor must retain the lock across revalidation and mutation.
-    """
+@contextmanager
+def locked_authorized_plan(db_path, authorized_roots, approval_hash, limit=None):
+    """Hold execution lock through the caller's entire authorized operation."""
     if not isinstance(approval_hash, str) or not approval_hash:
         raise RuntimeError("APPROVAL_REQUIRED")
 
@@ -215,9 +255,98 @@ def authorize_plan(db_path, authorized_roots, approval_hash, limit=None):
                     raise RuntimeError("FILE_PRECONDITION_CHANGED")
             if not hmac.compare_digest(result["plan_hash"], approval_hash):
                 raise RuntimeError("APPROVAL_HASH_MISMATCH")
-            return result
+            yield result
     finally:
         release_lock(lock)
+
+
+def authorize_plan(db_path, authorized_roots, approval_hash, limit=None):
+    """Validate without mutation; returned snapshot is not a lock lease."""
+    with locked_authorized_plan(db_path, authorized_roots, approval_hash, limit) as result:
+        return result
+
+
+def _rename_noreplace(src_fd, src_name, dst_fd, dst_name):
+    if sys.platform != "linux":
+        raise RuntimeError("UNSUPPORTED_PLATFORM")
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, "renameat2", None)
+    if rename is None:
+        raise RuntimeError("RENAME_NOREPLACE_UNAVAILABLE")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(src_fd, os.fsencode(src_name), dst_fd, os.fsencode(dst_name), 1) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def _digest_fd(fd):
+    digest = hashlib.sha256()
+    os.lseek(fd, 0, os.SEEK_SET)
+    while True:
+        data = os.read(fd, 1024 * 1024)
+        if not data:
+            return digest.hexdigest()
+        digest.update(data)
+
+
+def execute_single_move(db_path, authorized_roots, approval_hash):
+    """Execute one approved Linux same-filesystem MOVE; public paths remain closed."""
+    if sys.platform != "linux":
+        raise RuntimeError("UNSUPPORTED_PLATFORM")
+    with locked_authorized_plan(db_path, authorized_roots, approval_hash) as result:
+        actions = result["plan"]["actions"]
+        if len(actions) != 1 or actions[0]["action"] != "move":
+            raise RuntimeError("SINGLE_MOVE_REQUIRED")
+        item = actions[0]
+        source_dir, source_name = open_authorized_parent(item["src_path"], authorized_roots)
+        try:
+            dest_dir, dest_name = open_authorized_parent(item["dst_path"], authorized_roots)
+            try:
+                source_fd = os.open(source_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=source_dir)
+                try:
+                    st = os.fstat(source_fd)
+                    expected = item["source_precondition"]
+                    if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (expected["device"], expected["inode"], expected["size"], expected["mtime_ns"]) or _digest_fd(source_fd) != expected["sha256"]:
+                        raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
+                    if st.st_dev != os.fstat(dest_dir).st_dev:
+                        raise RuntimeError("CROSS_FILESYSTEM_UNSUPPORTED")
+                    current = os.stat(source_name, dir_fd=source_dir, follow_symlinks=False)
+                    if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns):
+                        raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
+                    with sqlite3.connect(Path(db_path).as_uri() + "?mode=rw", uri=True) as conn:
+                        conn.execute("PRAGMA foreign_keys=ON")
+                        validate_execution_schema(conn)
+                        if unresolved_execution_records(conn):
+                            raise RuntimeError("UNRESOLVED_EXECUTION_RECORDS")
+                        journal_id = record_execution_intent(conn, approval_hash, item)
+                        # Any later exception leaves durable intent for review.
+                        _rename_noreplace(source_dir, source_name, dest_dir, dest_name)
+                        os.fsync(source_dir)
+                        os.fsync(dest_dir)
+                        target = os.stat(dest_name, dir_fd=dest_dir, follow_symlinks=False)
+                        if (target.st_dev, target.st_ino, target.st_size, target.st_mtime_ns) != (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) or _digest_fd(source_fd) != expected["sha256"]:
+                            raise RuntimeError("DESTINATION_VERIFICATION_FAILED")
+                        try:
+                            os.stat(source_name, dir_fd=source_dir, follow_symlinks=False)
+                        except FileNotFoundError:
+                            pass
+                        else:
+                            raise RuntimeError("SOURCE_STILL_EXISTS")
+                        now = utcnow()
+                        with conn:
+                            a = conn.execute("UPDATE actions SET status='applied', applied_at=? WHERE id=? AND status='pending' AND src_path=? AND dst_path=?", (now, item["id"], item["src_path"], item["dst_path"]))
+                            f = conn.execute("UPDATE files SET original_path=?, lifecycle_state='applied', last_update=? WHERE id=? AND original_path=?", (item["dst_path"], now, item["file_id"], item["src_path"]))
+                            j = conn.execute("UPDATE execution_journal SET state='success', updated_at=? WHERE id=? AND state='intent'", (now, journal_id))
+                            if a.rowcount != 1 or f.rowcount != 1 or j.rowcount != 1:
+                                raise RuntimeError("RECONCILIATION_FAILED")
+                        return {"action_id": item["id"], "journal_id": journal_id, "status": "applied"}
+                finally:
+                    os.close(source_fd)
+            finally:
+                os.close(dest_dir)
+        finally:
+            os.close(source_dir)
 
 def ensure_parent(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -3,7 +3,7 @@ import sqlite3
 import pytest
 
 from backend import lock_service
-from backend.execute_actions import authorize_plan
+from backend.execute_actions import authorize_plan, locked_authorized_plan
 from backend.preview_service import build_execution_plan
 
 
@@ -104,3 +104,15 @@ def test_revalidates_after_lock_acquisition(setup_plan, monkeypatch):
     assert list(locks.iterdir()) == []
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT status FROM actions").fetchone() == ("pending",)
+
+
+def test_lock_is_retained_during_authorized_scope_and_released_on_failure(setup_plan):
+    db, music, _, locks = setup_plan
+    digest = preview(db, music)
+    with pytest.raises(ValueError):
+        with locked_authorized_plan(db, [music], digest):
+            assert (locks / "apply.lock").exists()
+            with pytest.raises(lock_service.LockError):
+                lock_service.acquire_lock("apply")
+            raise ValueError("simulated caller failure")
+    assert list(locks.iterdir()) == []
