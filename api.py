@@ -1318,6 +1318,9 @@ def startup_apply(
             detail="apply_deletions must be true to run apply engine"
         )
 
+    if not payload.dry_run:
+        raise HTTPException(status_code=409, detail="APPROVED_EXECUTION_NOT_AVAILABLE")
+
     # ---------- Resolve active DB ----------
     try:
         db_path = get_active_db_path()
@@ -1483,18 +1486,7 @@ def plan_actions(req: PlanActionsRequest):
     }
 
 def apply_deletions(conn, plan: List[ApplyFileResult]):
-    cur = conn.cursor()
-
-    for item in plan:
-        try:
-            os.remove(item.original_path)
-            cur.execute("DELETE FROM files WHERE id = ?", (item.file_id,))
-            item.status = "deleted"
-        except Exception as e:
-            item.status = "failed"
-            item.error = str(e)
-
-    conn.commit()
+    raise RuntimeError("APPROVED_EXECUTION_NOT_AVAILABLE")
 
 def save_apply_report(report: ApplyRunReport) -> str:
     os.makedirs(APPLY_REPORT_DIR, exist_ok=True)

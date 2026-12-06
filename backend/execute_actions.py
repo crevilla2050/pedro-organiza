@@ -29,6 +29,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 import os
 import json
+import hmac
 from dotenv import load_dotenv
 
 from backend.config_service import ensure_quarantine_exists
@@ -46,8 +47,6 @@ except Exception:
 load_dotenv()
 
 DB_PATH = os.getenv("MUSIC_DB")
-if not DB_PATH:
-    raise SystemExit("MUSIC_DB_NOT_SET")
 
 I18N_LANG = os.getenv("PEDRO_LANG", "en")
 I18N_PATH = Path("music-ui/src/i18n") / f"{I18N_LANG}.json"
@@ -99,6 +98,63 @@ def connect_db(path):
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def validate_execution_schema(conn):
+    """Reject databases lacking the infrastructure required for execution.
+
+    This is a read-only structural check, not a migration or a guarantee
+    that execution is safe. The executor remains disabled until journaling
+    and reconciliation are implemented and verified.
+    """
+    required = {
+        "files": {"id", "original_path", "lifecycle_state", "last_update"},
+        "actions": {"id", "file_id", "action", "src_path", "dst_path", "status", "error", "applied_at"},
+        "execution_journal": {"id", "plan_hash", "action_id", "state", "source", "destination", "updated_at"},
+    }
+    for table, columns in required.items():
+        found = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if not columns <= found:
+            raise RuntimeError(f"INCOMPATIBLE_EXECUTION_SCHEMA:{table}")
+    if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+        raise RuntimeError("FOREIGN_KEYS_DISABLED")
+
+
+def authorize_plan(db_path, authorized_roots, approval_hash, limit=None):
+    """Revalidate a preview while exclusively locked; never mutate files.
+
+    The returned snapshot is informational once the lock is released. A
+    future executor must retain the lock across revalidation and mutation.
+    """
+    if not isinstance(approval_hash, str) or not approval_hash:
+        raise RuntimeError("APPROVAL_REQUIRED")
+
+    from backend.lock_service import acquire_lock, release_lock
+    from backend.preview_service import build_execution_plan
+
+    lock = acquire_lock("apply")
+    try:
+        db = Path(db_path)
+        if not db.is_absolute() or not db.is_file():
+            raise RuntimeError("ACTIVE_DB_NOT_FOUND")
+        with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
+            conn.execute("PRAGMA foreign_keys=ON")
+            validate_execution_schema(conn)
+            result = build_execution_plan(db, authorized_roots, limit=limit)
+            for item in result["plan"]["actions"]:
+                if item["action"] != "move":
+                    raise RuntimeError("UNSUPPORTED_ACTION")
+                row = conn.execute(
+                    "SELECT original_path, lifecycle_state FROM files WHERE id=?",
+                    (item["file_id"],),
+                ).fetchone()
+                if not row or row[0] != item["src_path"] or row[1] in (None, "applied", "locked", "error"):
+                    raise RuntimeError("FILE_PRECONDITION_CHANGED")
+            if not hmac.compare_digest(result["plan_hash"], approval_hash):
+                raise RuntimeError("APPROVAL_HASH_MISMATCH")
+            return result
+    finally:
+        release_lock(lock)
 
 def ensure_parent(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -161,6 +217,10 @@ def execute_actions(
     concurrently with other instances of the application, as long as they
     are not modifying the same files.
     """
+    # Fail closed until execution is bound to a validated approved plan.
+    # In particular, a row with status=pending is not authorization.
+    raise RuntimeError("APPROVED_EXECUTION_NOT_AVAILABLE")
+
     # Allow temporary quarantine override per run.
     # Config remains authoritative unless explicitly overridden.
     if trash_root:

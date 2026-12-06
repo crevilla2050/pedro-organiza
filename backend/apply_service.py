@@ -9,10 +9,6 @@ import sys
 
 from backend.consolidate_music import analyze_files
 
-if not sys.stdin.isatty():
-    raise RuntimeError(
-        "Permanent delete requires an interactive terminal."
-    )
 
 def count_permanent_deletes(conn) -> int:
     row = conn.execute("""
@@ -34,6 +30,11 @@ def apply_actions(
     trash_root: str | None = None,
     allow_create_trash: bool = False,
 ) -> dict:
+
+    if dry_run:
+        from backend.preview_service import preview_apply
+        return preview_apply(limit=limit)
+    raise RuntimeError("APPROVED_EXECUTION_NOT_AVAILABLE")
 
     lock = acquire_lock("apply")
 
