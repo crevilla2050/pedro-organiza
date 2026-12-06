@@ -34,6 +34,7 @@ import ctypes
 import hashlib
 import stat
 import sys
+import uuid
 from contextlib import contextmanager
 from dotenv import load_dotenv
 
@@ -182,7 +183,7 @@ def unresolved_execution_records(conn):
     ).fetchall()
 
 
-def record_execution_intent(conn, plan_hash, item):
+def record_execution_intent(conn, plan_hash, item, details=None):
     """Commit intent before callers may attempt any filesystem mutation."""
     if conn.in_transaction:
         raise RuntimeError("JOURNAL_REQUIRES_CLEAN_TRANSACTION")
@@ -192,10 +193,10 @@ def record_execution_intent(conn, plan_hash, item):
     try:
         cursor = conn.execute(
             "INSERT INTO execution_journal "
-            "(plan_hash, action_id, operation, state, source, destination, source_precondition, updated_at) "
-            "VALUES (?, ?, ?, 'intent', ?, ?, ?, ?)",
+            "(plan_hash, action_id, operation, state, source, destination, source_precondition, updated_at, details) "
+            "VALUES (?, ?, ?, 'intent', ?, ?, ?, ?, ?)",
             (plan_hash, item["id"], item["action"], item["src_path"],
-             item.get("dst_path"), json.dumps(item["source_precondition"], sort_keys=True), utcnow()),
+             item.get("dst_path"), json.dumps(item["source_precondition"], sort_keys=True), utcnow(), details),
         )
         conn.commit()
         return cursor.lastrowid
@@ -318,8 +319,60 @@ def _known_unmoved(source_dir, source_name, dest_dir, dest_name, source_fd, expe
         return False
 
 
+def _copy_across(source_fd, source_dir, source_name, dest_dir, dest_name, temp_name, expected, item, roots):
+    """Copy via an exclusive destination-local temporary file; leave artifacts on failure."""
+    temp_fd = os.open(temp_name, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=dest_dir)
+    try:
+        source_stat = os.fstat(source_fd)
+        if source_stat.st_nlink != 1:
+            raise RuntimeError("CROSS_FILESYSTEM_HARDLINKS_UNSUPPORTED")
+        if not hasattr(os, "listxattr") or os.listxattr(source_fd):
+            raise RuntimeError("CROSS_FILESYSTEM_EXTENDED_METADATA_UNSUPPORTED")
+        temporary_stat = os.fstat(temp_fd)
+        if (temporary_stat.st_uid, temporary_stat.st_gid) != (source_stat.st_uid, source_stat.st_gid):
+            raise RuntimeError("CROSS_FILESYSTEM_OWNERSHIP_UNSUPPORTED")
+        os.lseek(source_fd, 0, os.SEEK_SET)
+        while True:
+            chunk = os.read(source_fd, 1024 * 1024)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            while view:
+                count = os.write(temp_fd, view)
+                if count <= 0:
+                    raise OSError("COPY_WRITE_FAILED")
+                view = view[count:]
+        os.fchmod(temp_fd, stat.S_IMODE(source_stat.st_mode))
+        os.utime(temp_fd, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+        os.fsync(temp_fd)
+        os.fsync(dest_dir)
+        if _digest_fd(temp_fd) != expected["sha256"]:
+            raise RuntimeError("COPY_VERIFICATION_FAILED")
+        _verify_parent_path(item["dst_path"], roots, dest_dir)
+        _rename_noreplace(dest_dir, temp_name, dest_dir, dest_name)
+        os.fsync(dest_dir)
+        _verify_parent_path(item["dst_path"], roots, dest_dir)
+        final = os.stat(dest_name, dir_fd=dest_dir, follow_symlinks=False)
+        temp = os.fstat(temp_fd)
+        if (final.st_dev, final.st_ino, final.st_size) != (temp.st_dev, temp.st_ino, expected["size"]) or _digest_fd(temp_fd) != expected["sha256"]:
+            raise RuntimeError("DESTINATION_VERIFICATION_FAILED")
+        _verify_parent_path(item["src_path"], roots, source_dir)
+        current = os.stat(source_name, dir_fd=source_dir, follow_symlinks=False)
+        if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (expected["device"], expected["inode"], expected["size"], expected["mtime_ns"]) or _digest_fd(source_fd) != expected["sha256"]:
+            raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
+        os.unlink(source_name, dir_fd=source_dir)
+        os.fsync(source_dir)
+        return final
+    finally:
+        os.close(temp_fd)
+
+
+def _same_filesystem(source_stat, dest_dir):
+    return source_stat.st_dev == os.fstat(dest_dir).st_dev
+
+
 def execute_single_move(db_path, authorized_roots, approval_hash):
-    """Execute one approved Linux same-filesystem MOVE; public paths remain closed."""
+    """Execute one approved Linux MOVE; public paths remain closed."""
     if sys.platform != "linux":
         raise RuntimeError("UNSUPPORTED_PLATFORM")
     with locked_authorized_plan(db_path, authorized_roots, approval_hash) as result:
@@ -337,8 +390,8 @@ def execute_single_move(db_path, authorized_roots, approval_hash):
                     expected = item["source_precondition"]
                     if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (expected["device"], expected["inode"], expected["size"], expected["mtime_ns"]) or _digest_fd(source_fd) != expected["sha256"]:
                         raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
-                    if st.st_dev != os.fstat(dest_dir).st_dev:
-                        raise RuntimeError("CROSS_FILESYSTEM_UNSUPPORTED")
+                    cross_device = not _same_filesystem(st, dest_dir)
+                    temp_name = f".pedro-move-{uuid.uuid4().hex}.tmp" if cross_device else None
                     current = os.stat(source_name, dir_fd=source_dir, follow_symlinks=False)
                     if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns):
                         raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
@@ -347,21 +400,25 @@ def execute_single_move(db_path, authorized_roots, approval_hash):
                         validate_execution_schema(conn)
                         if unresolved_execution_records(conn):
                             raise RuntimeError("UNRESOLVED_EXECUTION_RECORDS")
-                        journal_id = record_execution_intent(conn, approval_hash, item)
+                        details = json.dumps({"temporary_path": str(Path(item["dst_path"]).parent / temp_name)}) if temp_name else None
+                        journal_id = record_execution_intent(conn, approval_hash, item, details) if details else record_execution_intent(conn, approval_hash, item)
                         try:
                             _verify_parent_path(item["src_path"], authorized_roots, source_dir)
                             _verify_parent_path(item["dst_path"], authorized_roots, dest_dir)
                             current = os.stat(source_name, dir_fd=source_dir, follow_symlinks=False)
                             if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) or _digest_fd(source_fd) != expected["sha256"]:
                                 raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
-                            _rename_noreplace(source_dir, source_name, dest_dir, dest_name)
+                            if cross_device:
+                                copied = _copy_across(source_fd, source_dir, source_name, dest_dir, dest_name, temp_name, expected, item, authorized_roots)
+                            else:
+                                _rename_noreplace(source_dir, source_name, dest_dir, dest_name)
                         except Exception as error:
                             # A success reported as an exception, a replacement,
                             # or relocated parent must never be called failure.
                             try:
                                 _verify_parent_path(item["src_path"], authorized_roots, source_dir)
                                 _verify_parent_path(item["dst_path"], authorized_roots, dest_dir)
-                                if _known_unmoved(source_dir, source_name, dest_dir, dest_name, source_fd, expected):
+                                if not cross_device and _known_unmoved(source_dir, source_name, dest_dir, dest_name, source_fd, expected):
                                     record_execution_outcome(conn, journal_id, "failure", str(error))
                             except Exception:
                                 pass  # retain intent if either inspection or journal write fails
@@ -371,7 +428,8 @@ def execute_single_move(db_path, authorized_roots, approval_hash):
                         _verify_parent_path(item["dst_path"], authorized_roots, dest_dir)
                         _verify_parent_path(item["src_path"], authorized_roots, source_dir)
                         target = os.stat(dest_name, dir_fd=dest_dir, follow_symlinks=False)
-                        if (target.st_dev, target.st_ino, target.st_size, target.st_mtime_ns) != (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) or _digest_fd(source_fd) != expected["sha256"]:
+                        expected_target = copied if cross_device else st
+                        if (target.st_dev, target.st_ino, target.st_size, target.st_mtime_ns) != (expected_target.st_dev, expected_target.st_ino, expected_target.st_size, expected_target.st_mtime_ns) or _digest_fd(source_fd) != expected["sha256"]:
                             raise RuntimeError("DESTINATION_VERIFICATION_FAILED")
                         try:
                             os.stat(source_name, dir_fd=source_dir, follow_symlinks=False)

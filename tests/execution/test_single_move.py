@@ -1,4 +1,7 @@
 import sqlite3
+import os
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -137,3 +140,83 @@ def test_rename_succeeds_then_raises_remains_unresolved(move_case, monkeypatch):
     assert not source.exists() and target.exists()
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT state FROM execution_journal").fetchone() == ("intent",)
+
+
+def test_simulated_cross_device_move(move_case, monkeypatch):
+    db, root, source, target, approval, _ = move_case
+    monkeypatch.setattr(engine, "_same_filesystem", lambda *args: False)
+    engine.execute_single_move(db, [root], approval)
+    assert not source.exists() and target.read_bytes() == b"disposable audio contents"
+    with sqlite3.connect(db) as conn:
+        state, details = conn.execute("SELECT state, details FROM execution_journal").fetchone()
+        assert state == "success" and "temporary_path" in details
+        assert conn.execute("SELECT original_path FROM files").fetchone() == (str(target),)
+
+
+def test_real_cross_filesystem_move(move_case):
+    db, root, source, _, _, _ = move_case
+    if not Path("/dev/shm").is_dir():
+        pytest.skip("no tmpfs available")
+    try:
+        destination_dir = tempfile.TemporaryDirectory(prefix="pedro-test-", dir="/dev/shm")
+    except PermissionError:
+        pytest.skip("tmpfs is not writable")
+    with destination_dir as directory:
+        other = Path(directory)
+        if os.stat(root).st_dev == os.stat(other).st_dev:
+            pytest.skip("temporary directories are on the same filesystem")
+        target = other / "destination.wav"
+        with sqlite3.connect(db) as conn:
+            conn.execute("UPDATE actions SET dst_path=?", (str(target),))
+        approval = build_execution_plan(db, [root, other])["plan_hash"]
+        engine.execute_single_move(db, [root, other], approval)
+        assert not source.exists()
+        assert target.read_bytes() == b"disposable audio contents"
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT original_path FROM files").fetchone() == (str(target),)
+            assert conn.execute("SELECT state FROM execution_journal").fetchone() == ("success",)
+
+
+@pytest.mark.parametrize("failure", ["copy", "verification", "publication", "source_changed", "unlink", "after_copy", "after_publish", "reconcile"])
+def test_cross_device_failures_preserve_evidence(move_case, monkeypatch, failure):
+    db, root, source, target, approval, _ = move_case
+    monkeypatch.setattr(engine, "_same_filesystem", lambda *args: False)
+    if failure == "copy":
+        monkeypatch.setattr(engine.os, "write", lambda *args: (_ for _ in ()).throw(OSError("disk full")))
+    elif failure == "verification":
+        digest = engine._digest_fd
+        calls = [0]
+        def bad_digest(fd):
+            calls[0] += 1
+            return "bad" if calls[0] == 3 else digest(fd)
+        monkeypatch.setattr(engine, "_digest_fd", bad_digest)
+    elif failure in ("publication", "after_copy"):
+        def no_publish(*args):
+            if failure == "publication":
+                target.write_bytes(b"existing")
+            raise OSError("publication interrupted")
+        monkeypatch.setattr(engine, "_rename_noreplace", no_publish)
+    elif failure == "source_changed":
+        rename = engine._rename_noreplace
+        def modify_source(*args):
+            rename(*args)
+            source.write_bytes(b"changed source")
+        monkeypatch.setattr(engine, "_rename_noreplace", modify_source)
+    elif failure in ("unlink", "after_publish"):
+        unlink = engine.os.unlink
+        def no_unlink(path, *args, **kwargs):
+            if path == source.name:
+                raise OSError("source removal interrupted")
+            return unlink(path, *args, **kwargs)
+        monkeypatch.setattr(engine.os, "unlink", no_unlink)
+    else:
+        with sqlite3.connect(db) as conn:
+            conn.execute("CREATE TRIGGER reject_reconcile BEFORE UPDATE ON files BEGIN SELECT RAISE(ABORT, 'injected'); END")
+    with pytest.raises((RuntimeError, OSError, sqlite3.Error)):
+        engine.execute_single_move(db, [root], approval)
+    if failure != "reconcile":
+        assert source.exists()
+    with sqlite3.connect(db) as conn:
+        state, details = conn.execute("SELECT state, details FROM execution_journal").fetchone()
+        assert state == "intent" and "temporary_path" in details
+        assert conn.execute("SELECT status FROM actions").fetchone() == ("pending",)
