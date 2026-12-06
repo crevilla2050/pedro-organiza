@@ -246,7 +246,7 @@ def record_execution_intent(conn, plan_hash, item, details=None):
             "INSERT INTO execution_journal "
             "(plan_hash, action_id, operation, state, source, destination, source_precondition, updated_at, details) "
             "VALUES (?, ?, ?, 'intent', ?, ?, ?, ?, ?)",
-            (plan_hash, item["id"], item["action"], item["src_path"],
+            (plan_hash, item["id"], "quarantine" if item.get("delete_mode") == "quarantine" else item["action"], item["src_path"],
              item.get("dst_path"), json.dumps(item["source_precondition"], sort_keys=True), utcnow(), details),
         )
         conn.commit()
@@ -296,7 +296,7 @@ def record_precondition_rejection(conn, plan_hash, item, error):
     try:
         conn.execute(
             "INSERT INTO execution_journal (plan_hash, action_id, operation, state, source, destination, source_precondition, updated_at, details) VALUES (?, ?, ?, 'failure', ?, ?, ?, ?, ?)",
-            (plan_hash, item["id"], item["action"], item["src_path"], item.get("dst_path"), json.dumps(item["source_precondition"], sort_keys=True), utcnow(), json.dumps({"phase": "precondition_rejected", "error": str(error)})),
+            (plan_hash, item["id"], "quarantine" if item.get("delete_mode") == "quarantine" else item["action"], item["src_path"], item.get("dst_path"), json.dumps(item["source_precondition"], sort_keys=True), utcnow(), json.dumps({"phase": "precondition_rejected", "error": str(error)})),
         )
         conn.commit()
     except Exception:
@@ -305,7 +305,7 @@ def record_precondition_rejection(conn, plan_hash, item, error):
 
 
 @contextmanager
-def locked_authorized_plan(db_path, authorized_roots, approval_hash, limit=None):
+def locked_authorized_plan(db_path, authorized_roots, approval_hash, limit=None, archive_root=None, quarantine_root=None, permanent_approval=None):
     """Hold execution lock through the caller's entire authorized operation."""
     if not isinstance(approval_hash, str) or not approval_hash:
         raise RuntimeError("APPROVAL_REQUIRED")
@@ -323,9 +323,9 @@ def locked_authorized_plan(db_path, authorized_roots, approval_hash, limit=None)
             validate_execution_schema(conn)
             if unresolved_execution_records(conn):
                 raise RuntimeError("UNRESOLVED_EXECUTION_RECORDS")
-            result = build_execution_plan(db, authorized_roots, limit=limit)
+            result = build_execution_plan(db, authorized_roots, limit=limit, archive_root=archive_root, quarantine_root=quarantine_root)
             for item in result["plan"]["actions"]:
-                if item["action"] != "move":
+                if item["action"] not in ("move", "archive", "quarantine", "delete"):
                     raise RuntimeError("UNSUPPORTED_ACTION")
                 row = conn.execute(
                     "SELECT original_path, lifecycle_state FROM files WHERE id=?",
@@ -335,6 +335,9 @@ def locked_authorized_plan(db_path, authorized_roots, approval_hash, limit=None)
                     raise RuntimeError("FILE_PRECONDITION_CHANGED")
             if not hmac.compare_digest(result["plan_hash"], approval_hash):
                 raise RuntimeError("APPROVAL_HASH_MISMATCH")
+            if any(item.get("delete_mode") == "permanent" for item in result["plan"]["actions"]):
+                if not isinstance(permanent_approval, str) or not hmac.compare_digest(result["plan_hash"], permanent_approval):
+                    raise RuntimeError("PERMANENT_DELETE_AUTHORIZATION_REQUIRED")
             yield result
     finally:
         release_lock(lock)
@@ -456,8 +459,8 @@ def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal
         raise RuntimeError("UNSUPPORTED_PLATFORM")
     with nullcontext({"plan": {"actions": [item]}}) as result:
         actions = result["plan"]["actions"]
-        if len(actions) != 1 or actions[0]["action"] != "move":
-            raise RuntimeError("SINGLE_MOVE_REQUIRED")
+        if len(actions) != 1 or actions[0]["action"] not in ("move", "archive", "quarantine", "delete") or actions[0].get("delete_mode") == "permanent":
+            raise RuntimeError("UNSUPPORTED_ACTION")
         item = actions[0]
         source_dir, source_name = open_authorized_parent(item["src_path"], authorized_roots)
         try:
@@ -542,11 +545,51 @@ def execute_single_move(db_path, authorized_roots, approval_hash):
         return _execute_locked_move(db_path, authorized_roots, approval_hash, actions[0])
 
 
-def execute_move_batch(db_path, authorized_roots, approval_hash):
+def _execute_locked_delete(db_path, authorized_roots, item, journal_id):
+    """Permanently remove one separately authorized file; intent already committed."""
+    parent, name = open_authorized_parent(item["src_path"], authorized_roots)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            expected = item["source_precondition"]
+            current = os.fstat(fd)
+            identity = (expected["device"], expected["inode"], expected["size"], expected["mtime_ns"])
+            if not stat.S_ISREG(current.st_mode) or (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != identity or _digest_fd(fd) != expected["sha256"]:
+                raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
+            _verify_parent_path(item["src_path"], authorized_roots, parent)
+            current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != identity:
+                raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
+            os.unlink(name, dir_fd=parent)
+            os.fsync(parent)
+            _verify_parent_path(item["src_path"], authorized_roots, parent)
+            try:
+                os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise RuntimeError("SOURCE_STILL_EXISTS")
+            with sqlite3.connect(Path(db_path).as_uri() + "?mode=rw", uri=True) as conn:
+                conn.execute("PRAGMA foreign_keys=ON")
+                conn.execute("PRAGMA synchronous=FULL")
+                now = utcnow()
+                with conn:
+                    action = conn.execute("UPDATE actions SET status='applied', applied_at=? WHERE id=? AND status='pending' AND action='delete'", (now, item["id"]))
+                    file = conn.execute("UPDATE files SET lifecycle_state='applied', last_update=? WHERE id=? AND original_path=? AND delete_mode='permanent'", (now, item["file_id"], item["src_path"]))
+                    journal = conn.execute("UPDATE execution_journal SET state='success', updated_at=? WHERE id=? AND state='intent'", (now, journal_id))
+                    if action.rowcount != 1 or file.rowcount != 1 or journal.rowcount != 1:
+                        raise RuntimeError("RECONCILIATION_FAILED")
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
+
+
+def execute_move_batch(db_path, authorized_roots, approval_hash, archive_root=None, quarantine_root=None, permanent_approval=None):
     """Execute one approved plan under one lock, stopping at first failure."""
     if sys.platform != "linux":
         raise RuntimeError("UNSUPPORTED_PLATFORM")
-    with locked_authorized_plan(db_path, authorized_roots, approval_hash) as plan:
+    with locked_authorized_plan(db_path, authorized_roots, approval_hash, archive_root=archive_root, quarantine_root=quarantine_root, permanent_approval=permanent_approval) as plan:
         items = plan["plan"]["actions"]
         summary = {"successful": [], "failed": [], "unresolved": [], "unattempted": []}
         for index, item in enumerate(items):
@@ -563,6 +606,10 @@ def execute_move_batch(db_path, authorized_roots, approval_hash):
                     file_row = conn.execute("SELECT original_path, lifecycle_state FROM files WHERE id=?", (item["file_id"],)).fetchone()
                     if not file_row or file_row[0] != item["src_path"] or file_row[1] in (None, "applied", "locked", "error"):
                         raise RuntimeError("FILE_PRECONDITION_CHANGED")
+                    if item["action"] == "delete":
+                        mode = conn.execute("SELECT delete_mode FROM files WHERE id=?", (item["file_id"],)).fetchone()
+                        if not mode or (mode[0] or "quarantine") != item["delete_mode"]:
+                            raise RuntimeError("DELETE_MODE_CHANGED")
                     source = Path(item["src_path"])
                     st = source.stat()
                     expected = item["source_precondition"]
@@ -576,11 +623,15 @@ def execute_move_batch(db_path, authorized_roots, approval_hash):
                             raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
                     preconditions_passed = True
                     temp_name = f".pedro-move-{uuid.uuid4().hex}.tmp"
-                    details = json.dumps({"temporary_path": str(Path(item["dst_path"]).parent / temp_name), "destination_parent": str(Path(item["dst_path"]).parent)})
+                    details = None if item.get("delete_mode") == "permanent" else json.dumps({"temporary_path": str(Path(item["dst_path"]).parent / temp_name), "destination_parent": str(Path(item["dst_path"]).parent)})
                     journal_id = record_execution_intent(conn, approval_hash, item, details)
-                    fd, _ = _create_authorized_parent(item["dst_path"], authorized_roots, conn, journal_id)
-                    os.close(fd)
-                _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal_id, temp_name)
+                    if item.get("delete_mode") != "permanent":
+                        fd, _ = _create_authorized_parent(item["dst_path"], authorized_roots, conn, journal_id)
+                        os.close(fd)
+                if item.get("delete_mode") == "permanent":
+                    _execute_locked_delete(db_path, authorized_roots, item, journal_id)
+                else:
+                    _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal_id, temp_name)
                 summary["successful"].append(item["id"])
             except Exception as error:
                 state = None

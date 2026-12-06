@@ -200,6 +200,9 @@ def main():
     )
     apply_parser.add_argument("--root", action="append", default=[], help="Authorized absolute source or destination root (repeatable)")
     apply_parser.add_argument("--approve-hash", help="Execute the exact plan identified by this preview hash")
+    apply_parser.add_argument("--archive-root", help="Explicit authorized archive root")
+    apply_parser.add_argument("--quarantine-root", help="Explicit authorized quarantine root")
+    apply_parser.add_argument("--delete-authorization", help="Separately authorize permanent deletion for this plan hash")
 
     apply_parser.add_argument(
         "--limit",
@@ -263,14 +266,18 @@ def main():
                 validate_execution_schema(conn)
                 if unresolved_execution_records(conn):
                     raise RuntimeError("UNRESOLVED_EXECUTION_RECORDS")
-            preview = build_execution_plan(db_path, args.root)
+            preview = build_execution_plan(db_path, args.root, archive_root=args.archive_root, quarantine_root=args.quarantine_root)
             actions = preview["plan"]["actions"]
-            if any(action["action"] != "move" for action in actions):
-                raise RuntimeError("UNSUPPORTED_ACTION")
             if args.approve_hash is None:
-                print(json.dumps({"mode": "preview", "plan_hash": preview["plan_hash"], "move_count": len(actions), "actions": actions}, indent=2))
+                print(json.dumps({"mode": "preview", "plan_hash": preview["plan_hash"], "move_count": sum(a["action"] == "move" for a in actions), "actions": actions}, indent=2))
                 return 0
-            result = execute_move_batch(db_path, args.root, args.approve_hash)
+            has_permanent = any(a.get("delete_mode") == "permanent" for a in actions)
+            if has_permanent and args.delete_authorization != args.approve_hash:
+                raise RuntimeError("PERMANENT_DELETE_AUTHORIZATION_REQUIRED")
+            if has_permanent and sys.stdin.isatty():
+                if input("Type DELETE to authorize permanent deletion: ") != "DELETE":
+                    raise RuntimeError("PERMANENT_DELETE_CONFIRMATION_REQUIRED")
+            result = execute_move_batch(db_path, args.root, args.approve_hash, archive_root=args.archive_root, quarantine_root=args.quarantine_root, permanent_approval=args.delete_authorization)
             result["counts"] = {key: len(result[key]) for key in ("successful", "failed", "unresolved", "unattempted")}
             print(json.dumps(result, indent=2))
             return 1 if result["failed"] or result["unresolved"] or result["unattempted"] else 0

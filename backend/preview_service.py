@@ -6,7 +6,7 @@ from pathlib import Path
 from backend.active_db import get_active_db
 
 
-def build_execution_plan(db_path, authorized_roots, limit=None):
+def build_execution_plan(db_path, authorized_roots, limit=None, archive_root=None, quarantine_root=None):
     """Create a read-only snapshot; its hash is not execution authorization."""
     db = Path(db_path)
     if not db.is_absolute() or not db.is_file():
@@ -19,6 +19,13 @@ def build_execution_plan(db_path, authorized_roots, limit=None):
         roots.append(str(path))
     if not roots:
         raise RuntimeError("AUTHORIZED_ROOT_REQUIRED")
+    role_roots = {}
+    for role, value in (("archive", archive_root), ("quarantine", quarantine_root)):
+        if value is not None:
+            root = Path(value)
+            if not root.is_absolute() or root.resolve() != root or not root.is_dir() or str(root) not in roots:
+                raise RuntimeError("INVALID_OPERATION_ROOT")
+            role_roots[role] = str(root)
     if limit is not None and limit <= 0:
         raise RuntimeError("INVALID_LIMIT")
     uri = db.as_uri() + "?mode=ro"
@@ -30,6 +37,16 @@ def build_execution_plan(db_path, authorized_roots, limit=None):
             raise RuntimeError("INCOMPATIBLE_ACTION_SCHEMA")
         query = "SELECT id, file_id, action, src_path, dst_path FROM actions WHERE status='pending' ORDER BY id"
         rows = conn.execute(query + (" LIMIT ?" if limit else ""), (limit,) if limit else ()).fetchall()
+        delete_modes = {}
+        for row in rows:
+            if row["action"] == "delete":
+                columns = {r[1] for r in conn.execute("PRAGMA table_info(files)")}
+                if "delete_mode" not in columns:
+                    raise RuntimeError("INCOMPATIBLE_DELETE_SCHEMA")
+                file_row = conn.execute("SELECT delete_mode FROM files WHERE id=?", (row["file_id"],)).fetchone()
+                if file_row is None or file_row[0] not in (None, "quarantine", "permanent"):
+                    raise RuntimeError("INVALID_DELETE_MODE")
+                delete_modes[row["id"]] = file_row[0] or "quarantine"
     items = []
     destinations = set()
     for row in rows:
@@ -38,7 +55,14 @@ def build_execution_plan(db_path, authorized_roots, limit=None):
             raise RuntimeError("INVALID_SOURCE")
         if not any(source.is_relative_to(Path(root)) for root in roots):
             raise RuntimeError("SOURCE_OUTSIDE_AUTHORIZED_ROOTS")
-        if row["action"] == "move":
+        action = row["action"]
+        if action not in ("move", "archive", "quarantine", "delete"):
+            raise RuntimeError("UNSUPPORTED_ACTION")
+        mode = delete_modes.get(row["id"])
+        role = "archive" if action == "archive" else "quarantine" if action == "quarantine" or mode == "quarantine" else None
+        if role and role not in role_roots:
+            raise RuntimeError("OPERATION_ROOT_REQUIRED")
+        if action != "delete" or mode == "quarantine":
             raw_dst = row["dst_path"]
             if not raw_dst:
                 raise RuntimeError("INVALID_DESTINATION")
@@ -47,6 +71,8 @@ def build_execution_plan(db_path, authorized_roots, limit=None):
                 raise RuntimeError("INVALID_DESTINATION")
             if not any(dst.is_relative_to(Path(root)) and dst != Path(root) for root in roots):
                 raise RuntimeError("DESTINATION_OUTSIDE_AUTHORIZED_ROOTS")
+            if role and (not dst.is_relative_to(Path(role_roots[role])) or dst == Path(role_roots[role])):
+                raise RuntimeError("DESTINATION_OUTSIDE_OPERATION_ROOT")
             if dst == source or dst.exists() or dst.is_symlink() or str(dst) in destinations:
                 raise RuntimeError("DESTINATION_COLLISION")
             destinations.add(str(dst))
@@ -59,9 +85,11 @@ def build_execution_plan(db_path, authorized_roots, limit=None):
         if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
             raise RuntimeError("SOURCE_CHANGED")
         item = dict(row)
+        if action == "delete":
+            item["delete_mode"] = mode
         item["source_precondition"] = {"device": st.st_dev, "inode": st.st_ino, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest.hexdigest()}
         items.append(item)
-    plan = {"database": str(db.resolve()), "authorized_roots": sorted(set(roots)), "actions": items}
+    plan = {"database": str(db.resolve()), "authorized_roots": sorted(set(roots)), "operation_roots": role_roots, "actions": items}
     canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     return {"plan": plan, "plan_hash": hashlib.sha256(canonical).hexdigest()}
 

@@ -62,7 +62,7 @@ def test_stale_unsupported_and_unresolved_are_rejected(cli_case):
     with sqlite3.connect(db) as conn:
         conn.execute("UPDATE actions SET action='archive' WHERE id=1")
     unsupported = run()
-    assert unsupported.returncode != 0 and "UNSUPPORTED_ACTION" in unsupported.stderr
+    assert unsupported.returncode != 0 and "OPERATION_ROOT_REQUIRED" in unsupported.stderr
     with sqlite3.connect(db) as conn:
         conn.execute("UPDATE actions SET action='move' WHERE id=1")
         conn.execute("INSERT INTO execution_journal (plan_hash, action_id, operation, state, source, source_precondition, updated_at) VALUES ('x', 1, 'move', 'intent', 'x', '{}', 'x')")
