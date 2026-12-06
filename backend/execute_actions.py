@@ -110,7 +110,7 @@ def validate_execution_schema(conn):
     required = {
         "files": {"id", "original_path", "lifecycle_state", "last_update"},
         "actions": {"id", "file_id", "action", "src_path", "dst_path", "status", "error", "applied_at"},
-        "execution_journal": {"id", "plan_hash", "action_id", "state", "source", "destination", "updated_at"},
+        "execution_journal": {"id", "plan_hash", "action_id", "operation", "state", "source", "destination", "source_precondition", "updated_at", "details"},
     }
     for table, columns in required.items():
         found = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
@@ -118,6 +118,67 @@ def validate_execution_schema(conn):
             raise RuntimeError(f"INCOMPATIBLE_EXECUTION_SCHEMA:{table}")
     if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
         raise RuntimeError("FOREIGN_KEYS_DISABLED")
+
+
+def create_execution_journal(conn):
+    """Explicitly install journal infrastructure into a caller-approved DB."""
+    conn.execute("""CREATE TABLE execution_journal (
+        id INTEGER PRIMARY KEY, plan_hash TEXT NOT NULL, action_id INTEGER NOT NULL,
+        operation TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN
+        ('intent', 'success', 'failure', 'unresolved')),
+        source TEXT NOT NULL, destination TEXT, source_precondition TEXT NOT NULL,
+        updated_at TEXT NOT NULL, details TEXT
+    )""")
+    conn.commit()
+
+
+def unresolved_execution_records(conn):
+    return conn.execute(
+        "SELECT id, plan_hash, action_id, state FROM execution_journal "
+        "WHERE state IN ('intent', 'unresolved') ORDER BY id"
+    ).fetchall()
+
+
+def record_execution_intent(conn, plan_hash, item):
+    """Commit intent before callers may attempt any filesystem mutation."""
+    if conn.in_transaction:
+        raise RuntimeError("JOURNAL_REQUIRES_CLEAN_TRANSACTION")
+    if not plan_hash or not item.get("source_precondition"):
+        raise RuntimeError("INVALID_EXECUTION_INTENT")
+    conn.execute("PRAGMA synchronous=FULL")
+    try:
+        cursor = conn.execute(
+            "INSERT INTO execution_journal "
+            "(plan_hash, action_id, operation, state, source, destination, source_precondition, updated_at) "
+            "VALUES (?, ?, ?, 'intent', ?, ?, ?, ?)",
+            (plan_hash, item["id"], item["action"], item["src_path"],
+             item.get("dst_path"), json.dumps(item["source_precondition"], sort_keys=True), utcnow()),
+        )
+        conn.commit()
+        return cursor.lastrowid
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def record_execution_outcome(conn, journal_id, state, details=None):
+    if state not in ("success", "failure", "unresolved"):
+        raise ValueError("INVALID_EXECUTION_OUTCOME")
+    if conn.in_transaction:
+        raise RuntimeError("JOURNAL_REQUIRES_CLEAN_TRANSACTION")
+    conn.execute("PRAGMA synchronous=FULL")
+    try:
+        cursor = conn.execute(
+            "UPDATE execution_journal SET state=?, details=?, updated_at=? "
+            "WHERE id=? AND state='intent'",
+            (state, details, utcnow(), journal_id),
+        )
+        if cursor.rowcount != 1:
+            raise RuntimeError("JOURNAL_OUTCOME_NOT_PENDING")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def authorize_plan(db_path, authorized_roots, approval_hash, limit=None):
@@ -140,6 +201,8 @@ def authorize_plan(db_path, authorized_roots, approval_hash, limit=None):
         with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
             conn.execute("PRAGMA foreign_keys=ON")
             validate_execution_schema(conn)
+            if unresolved_execution_records(conn):
+                raise RuntimeError("UNRESOLVED_EXECUTION_RECORDS")
             result = build_execution_plan(db, authorized_roots, limit=limit)
             for item in result["plan"]["actions"]:
                 if item["action"] != "move":

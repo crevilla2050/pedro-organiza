@@ -20,7 +20,7 @@ def test_schema_check_requires_foreign_keys():
     with sqlite3.connect(":memory:") as conn:
         conn.execute("CREATE TABLE files (id INTEGER, original_path TEXT, lifecycle_state TEXT, last_update TEXT)")
         conn.execute("CREATE TABLE actions (id INTEGER, file_id INTEGER, action TEXT, src_path TEXT, dst_path TEXT, status TEXT, error TEXT, applied_at TEXT)")
-        conn.execute("CREATE TABLE execution_journal (id INTEGER, plan_hash TEXT, action_id INTEGER, state TEXT, source TEXT, destination TEXT, updated_at TEXT)")
+        conn.execute("CREATE TABLE execution_journal (id INTEGER, plan_hash TEXT, action_id INTEGER, operation TEXT, state TEXT, source TEXT, destination TEXT, source_precondition TEXT, updated_at TEXT, details TEXT)")
         with pytest.raises(RuntimeError, match="FOREIGN_KEYS_DISABLED"):
             validate_execution_schema(conn)
         conn.execute("PRAGMA foreign_keys=ON")

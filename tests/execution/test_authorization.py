@@ -20,7 +20,7 @@ def setup_plan(tmp_path, monkeypatch):
     with sqlite3.connect(db) as conn:
         conn.execute("CREATE TABLE files (id INTEGER, original_path TEXT, lifecycle_state TEXT, last_update TEXT)")
         conn.execute("CREATE TABLE actions (id INTEGER, file_id INTEGER, action TEXT, src_path TEXT, dst_path TEXT, status TEXT, error TEXT, applied_at TEXT)")
-        conn.execute("CREATE TABLE execution_journal (id INTEGER, plan_hash TEXT, action_id INTEGER, state TEXT, source TEXT, destination TEXT, updated_at TEXT)")
+        conn.execute("CREATE TABLE execution_journal (id INTEGER, plan_hash TEXT, action_id INTEGER, operation TEXT, state TEXT, source TEXT, destination TEXT, source_precondition TEXT, updated_at TEXT, details TEXT)")
         conn.execute("INSERT INTO files VALUES (1, ?, 'new', '')", (str(source),))
         conn.execute("INSERT INTO actions VALUES (1, 1, 'move', ?, ?, 'pending', NULL, NULL)", (str(source), str(music / "out.wav")))
     return db, music, source, locks
