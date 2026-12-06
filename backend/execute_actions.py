@@ -234,13 +234,14 @@ def unresolved_execution_records(conn):
     ).fetchall()
 
 
-def record_execution_intent(conn, plan_hash, item, details=None):
+def record_execution_intent(conn, plan_hash, item, details=None, *, commit=True):
     """Commit intent before callers may attempt any filesystem mutation."""
-    if conn.in_transaction:
+    if commit and conn.in_transaction:
         raise RuntimeError("JOURNAL_REQUIRES_CLEAN_TRANSACTION")
     if not plan_hash or not item.get("source_precondition"):
         raise RuntimeError("INVALID_EXECUTION_INTENT")
-    conn.execute("PRAGMA synchronous=FULL")
+    if commit:
+        conn.execute("PRAGMA synchronous=FULL")
     try:
         cursor = conn.execute(
             "INSERT INTO execution_journal "
@@ -249,10 +250,12 @@ def record_execution_intent(conn, plan_hash, item, details=None):
             (plan_hash, item["id"], "quarantine" if item.get("delete_mode") == "quarantine" else item["action"], item["src_path"],
              item.get("dst_path"), json.dumps(item["source_precondition"], sort_keys=True), utcnow(), details),
         )
-        conn.commit()
+        if commit:
+            conn.commit()
         return cursor.lastrowid
     except Exception:
-        conn.rollback()
+        if commit:
+            conn.rollback()
         raise
 
 
@@ -305,7 +308,7 @@ def record_precondition_rejection(conn, plan_hash, item, error):
 
 
 @contextmanager
-def locked_authorized_plan(db_path, authorized_roots, approval_hash, limit=None, archive_root=None, quarantine_root=None, permanent_approval=None):
+def locked_authorized_plan(db_path, authorized_roots, approval_hash, limit=None, archive_root=None, quarantine_root=None, permanent_approval=None, export_preset=None):
     """Hold execution lock through the caller's entire authorized operation."""
     if not isinstance(approval_hash, str) or not approval_hash:
         raise RuntimeError("APPROVAL_REQUIRED")
@@ -323,15 +326,20 @@ def locked_authorized_plan(db_path, authorized_roots, approval_hash, limit=None,
             validate_execution_schema(conn)
             if unresolved_execution_records(conn):
                 raise RuntimeError("UNRESOLVED_EXECUTION_RECORDS")
-            result = build_execution_plan(db, authorized_roots, limit=limit, archive_root=archive_root, quarantine_root=quarantine_root)
+            if export_preset is not None:
+                from backend.export_preview import build_export_execution_plan
+                result = build_export_execution_plan(db, export_preset, authorized_roots)
+            else:
+                result = build_execution_plan(db, authorized_roots, limit=limit, archive_root=archive_root, quarantine_root=quarantine_root)
             for item in result["plan"]["actions"]:
-                if item["action"] not in ("move", "archive", "quarantine", "delete"):
+                if item["action"] not in ("move", "copy", "archive", "quarantine", "delete"):
                     raise RuntimeError("UNSUPPORTED_ACTION")
                 row = conn.execute(
                     "SELECT original_path, lifecycle_state FROM files WHERE id=?",
                     (item["file_id"],),
                 ).fetchone()
-                if not row or row[0] != item["src_path"] or row[1] in (None, "applied", "locked", "error"):
+                excluded = (None, "locked", "error") if export_preset is not None else (None, "applied", "locked", "error")
+                if not row or row[0] != item["src_path"] or row[1] in excluded:
                     raise RuntimeError("FILE_PRECONDITION_CHANGED")
             if not hmac.compare_digest(result["plan_hash"], approval_hash):
                 raise RuntimeError("APPROVAL_HASH_MISMATCH")
@@ -401,7 +409,7 @@ def _known_unmoved(source_dir, source_name, dest_dir, dest_name, source_fd, expe
         return False
 
 
-def _copy_across(source_fd, source_dir, source_name, dest_dir, dest_name, temp_name, expected, item, roots):
+def _copy_across(source_fd, source_dir, source_name, dest_dir, dest_name, temp_name, expected, item, roots, preserve_source=False):
     """Copy via an exclusive destination-local temporary file; leave artifacts on failure."""
     temp_fd = os.open(temp_name, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=dest_dir)
     try:
@@ -442,8 +450,9 @@ def _copy_across(source_fd, source_dir, source_name, dest_dir, dest_name, temp_n
         current = os.stat(source_name, dir_fd=source_dir, follow_symlinks=False)
         if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (expected["device"], expected["inode"], expected["size"], expected["mtime_ns"]) or _digest_fd(source_fd) != expected["sha256"]:
             raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
-        os.unlink(source_name, dir_fd=source_dir)
-        os.fsync(source_dir)
+        if not preserve_source:
+            os.unlink(source_name, dir_fd=source_dir)
+            os.fsync(source_dir)
         return final
     finally:
         os.close(temp_fd)
@@ -459,7 +468,7 @@ def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal
         raise RuntimeError("UNSUPPORTED_PLATFORM")
     with nullcontext({"plan": {"actions": [item]}}) as result:
         actions = result["plan"]["actions"]
-        if len(actions) != 1 or actions[0]["action"] not in ("move", "archive", "quarantine", "delete") or actions[0].get("delete_mode") == "permanent":
+        if len(actions) != 1 or actions[0]["action"] not in ("move", "copy", "archive", "quarantine", "delete") or actions[0].get("delete_mode") == "permanent":
             raise RuntimeError("UNSUPPORTED_ACTION")
         item = actions[0]
         source_dir, source_name = open_authorized_parent(item["src_path"], authorized_roots)
@@ -472,7 +481,7 @@ def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal
                     expected = item["source_precondition"]
                     if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (expected["device"], expected["inode"], expected["size"], expected["mtime_ns"]) or _digest_fd(source_fd) != expected["sha256"]:
                         raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
-                    cross_device = not _same_filesystem(st, dest_dir)
+                    cross_device = item["action"] == "copy" or not _same_filesystem(st, dest_dir)
                     temp_name = (temp_name or f".pedro-move-{uuid.uuid4().hex}.tmp") if cross_device else None
                     current = os.stat(source_name, dir_fd=source_dir, follow_symlinks=False)
                     if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns):
@@ -493,7 +502,7 @@ def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal
                             if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) or _digest_fd(source_fd) != expected["sha256"]:
                                 raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
                             if cross_device:
-                                copied = _copy_across(source_fd, source_dir, source_name, dest_dir, dest_name, temp_name, expected, item, authorized_roots)
+                                copied = _copy_across(source_fd, source_dir, source_name, dest_dir, dest_name, temp_name, expected, item, authorized_roots, preserve_source=item["action"] == "copy")
                             else:
                                 _rename_noreplace(source_dir, source_name, dest_dir, dest_name)
                         except Exception as error:
@@ -516,17 +525,26 @@ def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal
                         if (target.st_dev, target.st_ino, target.st_size, target.st_mtime_ns) != (expected_target.st_dev, expected_target.st_ino, expected_target.st_size, expected_target.st_mtime_ns) or _digest_fd(source_fd) != expected["sha256"]:
                             raise RuntimeError("DESTINATION_VERIFICATION_FAILED")
                         try:
-                            os.stat(source_name, dir_fd=source_dir, follow_symlinks=False)
+                            remaining = os.stat(source_name, dir_fd=source_dir, follow_symlinks=False)
                         except FileNotFoundError:
-                            pass
+                            if item["action"] == "copy":
+                                raise RuntimeError("SOURCE_MISSING_AFTER_COPY")
                         else:
-                            raise RuntimeError("SOURCE_STILL_EXISTS")
+                            if item["action"] != "copy":
+                                raise RuntimeError("SOURCE_STILL_EXISTS")
+                            if (remaining.st_dev, remaining.st_ino, remaining.st_size, remaining.st_mtime_ns) != (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns):
+                                raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
                         now = utcnow()
                         with conn:
-                            a = conn.execute("UPDATE actions SET status='applied', applied_at=? WHERE id=? AND status='pending' AND src_path=? AND dst_path=?", (now, item["id"], item["src_path"], item["dst_path"]))
-                            f = conn.execute("UPDATE files SET original_path=?, lifecycle_state='applied', last_update=? WHERE id=? AND original_path=?", (item["dst_path"], now, item["file_id"], item["src_path"]))
+                            expected_status = "export_pending" if item.get("export_action") else "pending"
+                            a = conn.execute("UPDATE actions SET status='applied', applied_at=? WHERE id=? AND status=? AND src_path=? AND dst_path=?", (now, item["id"], expected_status, item["src_path"], item["dst_path"]))
+                            if item["action"] == "copy":
+                                file_ok = conn.execute("SELECT 1 FROM files WHERE id=? AND original_path=?", (item["file_id"], item["src_path"])).fetchone() is not None
+                            else:
+                                f = conn.execute("UPDATE files SET original_path=?, lifecycle_state='applied', last_update=? WHERE id=? AND original_path=?", (item["dst_path"], now, item["file_id"], item["src_path"]))
+                                file_ok = f.rowcount == 1
                             j = conn.execute("UPDATE execution_journal SET state='success', updated_at=? WHERE id=? AND state='intent'", (now, journal_id))
-                            if a.rowcount != 1 or f.rowcount != 1 or j.rowcount != 1:
+                            if a.rowcount != 1 or not file_ok or j.rowcount != 1:
                                 raise RuntimeError("RECONCILIATION_FAILED")
                         return {"action_id": item["id"], "journal_id": journal_id, "status": "applied"}
                 finally:
@@ -585,14 +603,16 @@ def _execute_locked_delete(db_path, authorized_roots, item, journal_id):
         os.close(parent)
 
 
-def execute_move_batch(db_path, authorized_roots, approval_hash, archive_root=None, quarantine_root=None, permanent_approval=None):
+def execute_move_batch(db_path, authorized_roots, approval_hash, archive_root=None, quarantine_root=None, permanent_approval=None, export_preset=None):
     """Execute one approved plan under one lock, stopping at first failure."""
     if sys.platform != "linux":
         raise RuntimeError("UNSUPPORTED_PLATFORM")
-    with locked_authorized_plan(db_path, authorized_roots, approval_hash, archive_root=archive_root, quarantine_root=quarantine_root, permanent_approval=permanent_approval) as plan:
+    with locked_authorized_plan(db_path, authorized_roots, approval_hash, archive_root=archive_root, quarantine_root=quarantine_root, permanent_approval=permanent_approval, export_preset=export_preset) as plan:
         items = plan["plan"]["actions"]
         summary = {"successful": [], "failed": [], "unresolved": [], "unattempted": []}
         for index, item in enumerate(items):
+            report_id = item["file_id"] if export_preset is not None else item["id"]
+            report_key = "file_id" if export_preset is not None else "action_id"
             journal_id = None
             preconditions_passed = False
             try:
@@ -600,11 +620,13 @@ def execute_move_batch(db_path, authorized_roots, approval_hash, archive_root=No
                 with sqlite3.connect(Path(db_path).as_uri() + "?mode=rw", uri=True) as conn:
                     conn.execute("PRAGMA foreign_keys=ON")
                     validate_execution_schema(conn)
-                    row = conn.execute("SELECT file_id, action, src_path, dst_path, status FROM actions WHERE id=?", (item["id"],)).fetchone()
-                    if row != (item["file_id"], item["action"], item["src_path"], item["dst_path"], "pending"):
-                        raise RuntimeError("ACTION_PRECONDITION_CHANGED")
+                    if export_preset is None:
+                        row = conn.execute("SELECT file_id, action, src_path, dst_path, status FROM actions WHERE id=?", (item["id"],)).fetchone()
+                        if row != (item["file_id"], item["action"], item["src_path"], item["dst_path"], "pending"):
+                            raise RuntimeError("ACTION_PRECONDITION_CHANGED")
                     file_row = conn.execute("SELECT original_path, lifecycle_state FROM files WHERE id=?", (item["file_id"],)).fetchone()
-                    if not file_row or file_row[0] != item["src_path"] or file_row[1] in (None, "applied", "locked", "error"):
+                    excluded = (None, "locked", "error") if export_preset is not None else (None, "applied", "locked", "error")
+                    if not file_row or file_row[0] != item["src_path"] or file_row[1] in excluded:
                         raise RuntimeError("FILE_PRECONDITION_CHANGED")
                     if item["action"] == "delete":
                         mode = conn.execute("SELECT delete_mode FROM files WHERE id=?", (item["file_id"],)).fetchone()
@@ -624,7 +646,26 @@ def execute_move_batch(db_path, authorized_roots, approval_hash, archive_root=No
                     preconditions_passed = True
                     temp_name = f".pedro-move-{uuid.uuid4().hex}.tmp"
                     details = None if item.get("delete_mode") == "permanent" else json.dumps({"temporary_path": str(Path(item["dst_path"]).parent / temp_name), "destination_parent": str(Path(item["dst_path"]).parent)})
-                    journal_id = record_execution_intent(conn, approval_hash, item, details)
+                    if export_preset is not None:
+                        conn.execute("PRAGMA synchronous=FULL")
+                        try:
+                            conn.execute("BEGIN IMMEDIATE")
+                            item = dict(item)
+                            columns = {row[1] for row in conn.execute("PRAGMA table_info(actions)")}
+                            if "created_at" in columns:
+                                cursor = conn.execute("INSERT INTO actions (file_id, action, src_path, dst_path, status, created_at) VALUES (?, 'copy', ?, ?, 'export_pending', ?)", (item["file_id"], item["src_path"], item["dst_path"], utcnow()))
+                            else:
+                                cursor = conn.execute("INSERT INTO actions (file_id, action, src_path, dst_path, status) VALUES (?, 'copy', ?, ?, 'export_pending')", (item["file_id"], item["src_path"], item["dst_path"]))
+                            item["id"] = cursor.lastrowid
+                            item["export_action"] = True
+                            journal_id = record_execution_intent(conn, approval_hash, item, details, commit=False)
+                            conn.commit()
+                        except BaseException:
+                            conn.rollback()
+                            journal_id = None
+                            raise
+                    else:
+                        journal_id = record_execution_intent(conn, approval_hash, item, details)
                     if item.get("delete_mode") != "permanent":
                         fd, _ = _create_authorized_parent(item["dst_path"], authorized_roots, conn, journal_id)
                         os.close(fd)
@@ -632,7 +673,7 @@ def execute_move_batch(db_path, authorized_roots, approval_hash, archive_root=No
                     _execute_locked_delete(db_path, authorized_roots, item, journal_id)
                 else:
                     _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal_id, temp_name)
-                summary["successful"].append(item["id"])
+                summary["successful"].append(report_id)
             except Exception as error:
                 state = None
                 if journal_id is not None:
@@ -644,16 +685,16 @@ def execute_move_batch(db_path, authorized_roots, approval_hash, archive_root=No
                         with sqlite3.connect(Path(db_path).as_uri() + "?mode=rw", uri=True) as conn:
                             record_precondition_rejection(conn, approval_hash, item, error)
                     except Exception as audit_error:
-                        summary["unresolved"].append({"action_id": item["id"], "error": f"AUDIT_WRITE_FAILED: {audit_error}; original: {error}"})
-                        summary["unattempted"] = [a["id"] for a in items[index + 1:]]
+                        summary["unresolved"].append({report_key: report_id, "error": f"AUDIT_WRITE_FAILED: {audit_error}; original: {error}"})
+                        summary["unattempted"] = [a["file_id"] if export_preset is not None else a["id"] for a in items[index + 1:]]
                         break
                 else:
-                    summary["unresolved"].append({"action_id": item["id"], "error": f"INTENT_WRITE_FAILED: {error}"})
-                    summary["unattempted"] = [a["id"] for a in items[index + 1:]]
+                    summary["unresolved"].append({report_key: report_id, "error": f"INTENT_WRITE_FAILED: {error}"})
+                    summary["unattempted"] = [a["file_id"] if export_preset is not None else a["id"] for a in items[index + 1:]]
                     break
                 bucket = "unresolved" if journal_id is not None and state != "failure" else "failed"
-                summary[bucket].append({"action_id": item["id"], "error": str(error)})
-                summary["unattempted"] = [a["id"] for a in items[index + 1:]]
+                summary[bucket].append({report_key: report_id, "error": str(error)})
+                summary["unattempted"] = [a["file_id"] if export_preset is not None else a["id"] for a in items[index + 1:]]
                 break
         return summary
 

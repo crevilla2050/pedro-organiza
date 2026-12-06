@@ -45,18 +45,5 @@ class ExportPreset(BaseModel):
     target_root: str
 
     layout: ExportLayout
-    filters = ExportFilters(
-        include_genres=[g.lower() for g in args.add_genre],
-        exclude_genres=[g.lower() for g in args.exclude_genre],
-
-        only_states=args.only_state,
-        exclude_states=args.exclude_state,
-
-        exclude_mark_delete=(args.exclude_mark_delete == "yes"),
-
-        include_artists=[a.strip() for a in args.include_artist],
-        exclude_artists=[a.strip() for a in args.exclude_artist],
-
-        include_albums=[a.strip() for a in args.include_album],
-    )
-    options: ExportOptions = ExportOptions()
+    filters: ExportFilters = Field(default_factory=ExportFilters)
+    options: ExportOptions = Field(default_factory=ExportOptions)

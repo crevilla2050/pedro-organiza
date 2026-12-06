@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import hashlib
 from pathlib import Path
 from typing import Dict, List, Any
 
@@ -21,7 +22,10 @@ def load_preset(preset_path: str) -> Dict[str, Any]:
 # ---------------------------------------------------------
 
 def connect_db(db_path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path)
+    path = Path(db_path)
+    if not path.is_absolute() or not path.is_file():
+        raise ValueError("INVALID_DATABASE_PATH")
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -61,8 +65,11 @@ def build_preview(db_path: str, preset_path: str) -> Dict[str, Any]:
     conn = connect_db(db_path)
 
     rows = fetch_export_candidates(conn)
+    conn.close()
 
-    target_root = Path(preset["target_root"]).resolve()
+    target_root = Path(preset["target_root"])
+    if not target_root.is_absolute() or target_root.resolve() != target_root:
+        raise ValueError("INVALID_EXPORT_ROOT")
     layout_pattern = preset["layout"]["pattern"]
 
     items = []
@@ -72,7 +79,11 @@ def build_preview(db_path: str, preset_path: str) -> Dict[str, Any]:
         meta = dict(row)
 
         export_rel = resolve_layout_path(meta, layout_pattern)
+        if export_rel.is_absolute() or ".." in export_rel.parts or not export_rel.parts:
+            raise ValueError("INVALID_EXPORT_LAYOUT")
         export_abs = target_root / export_rel
+        if export_abs.resolve() != export_abs:
+            raise ValueError("EXPORT_SYMLINK_ESCAPE")
 
         size = meta.get("size_bytes") or 0
         total_size += size
@@ -117,4 +128,51 @@ def build_preview(db_path: str, preset_path: str) -> Dict[str, Any]:
 
     return preview_core
 
-    
+
+def build_export_execution_plan(db_path, preset_path, authorized_roots):
+    """Convert the existing export layout into a hash-bound COPY plan."""
+    preset = load_preset(preset_path)
+    filters = preset.get("filters") or {}
+    supported_filter_defaults = {"exclude_mark_delete": True}
+    for key, value in filters.items():
+        if key in supported_filter_defaults and value == supported_filter_defaults[key]:
+            continue
+        if value not in (None, [], False, ""):
+            raise RuntimeError("UNSUPPORTED_EXPORT_FILTER")
+        if key == "exclude_mark_delete" and value is False:
+            raise RuntimeError("UNSUPPORTED_EXPORT_FILTER")
+    options = preset.get("options") or {}
+    if any(value not in (None, False) for value in options.values()):
+        raise RuntimeError("UNSUPPORTED_EXPORT_OPTION")
+    preview = build_preview(db_path, preset_path)
+    roots = [Path(value) for value in authorized_roots]
+    if not roots or any(not root.is_absolute() or not root.is_dir() or root.resolve() != root for root in roots):
+        raise RuntimeError("INVALID_AUTHORIZED_ROOT")
+    target_root = Path(preview["summary"]["target_root"])
+    if not any(target_root == root or target_root.is_relative_to(root) for root in roots):
+        raise RuntimeError("EXPORT_ROOT_NOT_AUTHORIZED")
+    if preview["conflicts"]:
+        raise RuntimeError("EXPORT_DESTINATION_COLLISION")
+    actions = []
+    for entry in preview["items"]:
+        source = Path(entry["source"])
+        destination = Path(entry["destination"])
+        if not source.is_absolute() or source.resolve() != source or not source.is_file() or not any(source.is_relative_to(root) for root in roots):
+            raise RuntimeError("INVALID_SOURCE")
+        if not destination.is_relative_to(target_root) or destination == target_root or destination.resolve() != destination:
+            raise RuntimeError("INVALID_EXPORT_DESTINATION")
+        if destination.exists() or destination.is_symlink():
+            raise RuntimeError("DESTINATION_COLLISION")
+        st = source.stat()
+        digest = hashlib.sha256()
+        with source.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        after = source.stat()
+        if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+            raise RuntimeError("SOURCE_CHANGED")
+        actions.append({"id": -entry["file_id"], "file_id": entry["file_id"], "action": "copy", "src_path": str(source), "dst_path": str(destination), "source_precondition": {"device": st.st_dev, "inode": st.st_ino, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest.hexdigest()}})
+    plan = {"database": str(Path(db_path).resolve()), "authorized_roots": sorted({str(root) for root in roots}), "export_root": str(target_root), "actions": actions}
+    return {"plan": plan, "plan_hash": sha256_hex(canonical_json(plan))}
+
+

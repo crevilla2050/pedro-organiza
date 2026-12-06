@@ -1,8 +1,9 @@
 import argparse
 import json
+import sys
 from pathlib import Path
 
-from backend.export_preview import build_preview
+from backend.export_preview import build_preview, build_export_execution_plan
 
 
 def cmd_export_preview(args):
@@ -12,10 +13,15 @@ def cmd_export_preview(args):
         print(f"Preset not found: {preset_path}")
         return 1
 
-    with open(preset_path, "r", encoding="utf-8") as f:
-        preset = json.load(f)
-
-    preview = build_preview(preset, args.db)
+    if args.root:
+        try:
+            preview = build_export_execution_plan(args.db, str(preset_path), args.root)
+        except (RuntimeError, ValueError, OSError) as error:
+            print(json.dumps({"error": str(error)}), file=sys.stderr)
+            return 2
+        print(json.dumps(preview, indent=2))
+        return 0
+    preview = build_preview(args.db, str(preset_path))
 
     # ---------- JSON output ----------
     if args.json:
@@ -42,6 +48,19 @@ def cmd_export_preview(args):
             print(f"  {item['destination']}")
 
     return 0
+
+
+def cmd_export_apply(args):
+    from backend.execute_actions import execute_move_batch
+    import sqlite3
+    try:
+        result = execute_move_batch(args.db, args.root, args.approve_hash, export_preset=args.preset)
+        result["counts"] = {key: len(result[key]) for key in ("successful", "failed", "unresolved", "unattempted")}
+        print(json.dumps(result, indent=2))
+        return 1 if result["failed"] or result["unresolved"] or result["unattempted"] else 0
+    except (RuntimeError, ValueError, OSError, sqlite3.Error) as error:
+        print(json.dumps({"error": str(error)}), file=sys.stderr)
+        return 2
 
 
 def register_export_subparser(subparsers):
@@ -81,5 +100,13 @@ def register_export_subparser(subparsers):
         default=5,
         help="Show first N files (default 5)"
     )
+    preview_parser.add_argument("--root", action="append", default=[], help="Authorized absolute root (repeatable)")
 
     preview_parser.set_defaults(func=cmd_export_preview)
+
+    apply_parser = export_sub.add_parser("apply", help="Execute an approved COPY export")
+    apply_parser.add_argument("preset")
+    apply_parser.add_argument("--db", required=True)
+    apply_parser.add_argument("--root", action="append", required=True)
+    apply_parser.add_argument("--approve-hash", required=True)
+    apply_parser.set_defaults(func=cmd_export_apply)

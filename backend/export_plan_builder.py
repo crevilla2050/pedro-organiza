@@ -103,7 +103,29 @@ def build_export_plan(
             summary.warnings += 1
             continue
 
-        desired_files[dst_path] = {
+        # A stored absolute recommendation is relative to the canonical
+        # library, never a destination that may override the export root.
+        candidate = Path(dst_path)
+        if candidate.is_absolute():
+            library = Path(library_root)
+            if not library.is_absolute() or candidate.resolve() != candidate:
+                raise ValueError("INVALID_RECOMMENDED_PATH")
+            try:
+                candidate = candidate.relative_to(library)
+            except ValueError:
+                raise ValueError("RECOMMENDED_PATH_OUTSIDE_LIBRARY")
+        if candidate.is_absolute() or ".." in candidate.parts or not candidate.parts:
+            raise ValueError("INVALID_RECOMMENDED_PATH")
+        export_root = Path(preset.target_root)
+        if not export_root.is_absolute() or export_root.resolve() != export_root:
+            raise ValueError("INVALID_EXPORT_ROOT")
+        export_destination = export_root / candidate
+        if export_destination.resolve() != export_destination:
+            raise ValueError("EXPORT_SYMLINK_ESCAPE")
+        key = str(candidate)
+        if key in desired_files:
+            raise ValueError("EXPORT_DESTINATION_COLLISION")
+        desired_files[key] = {
             "file_id": file_id,
             "src_path": src_path,
             "sha256": row["sha256"],

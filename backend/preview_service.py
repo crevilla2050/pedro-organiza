@@ -56,7 +56,7 @@ def build_execution_plan(db_path, authorized_roots, limit=None, archive_root=Non
         if not any(source.is_relative_to(Path(root)) for root in roots):
             raise RuntimeError("SOURCE_OUTSIDE_AUTHORIZED_ROOTS")
         action = row["action"]
-        if action not in ("move", "archive", "quarantine", "delete"):
+        if action not in ("move", "copy", "archive", "quarantine", "delete"):
             raise RuntimeError("UNSUPPORTED_ACTION")
         mode = delete_modes.get(row["id"])
         role = "archive" if action == "archive" else "quarantine" if action == "quarantine" or mode == "quarantine" else None

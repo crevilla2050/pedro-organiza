@@ -290,8 +290,7 @@ def main():
     
     # Generic subcommand handler (for modular CLIs)
     if hasattr(args, "func"):
-        args.func(args)
-        return
+        return args.func(args)
 
     # ---------------- DB commands ----------------
     if args.command == "db":

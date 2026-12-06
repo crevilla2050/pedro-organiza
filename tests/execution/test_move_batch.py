@@ -155,6 +155,54 @@ def test_batch_refuses_symlink_destination_before_mutation(batch, tmp_path):
     assert all(source.exists() for source in sources) and not list(outside.iterdir())
 
 
+def test_copy_batch_preserves_sources_and_database_paths(batch):
+    db, root, sources, targets, _, _ = batch
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE actions SET action='copy'")
+    approval = build_execution_plan(db, [root])["plan_hash"]
+    result = engine.execute_move_batch(db, [root], approval)
+    assert result["successful"] == [1, 2, 3]
+    assert [p.read_bytes() for p in sources] == [b"audio-1", b"audio-2", b"audio-3"]
+    assert [p.read_bytes() for p in targets] == [b"audio-1", b"audio-2", b"audio-3"]
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT original_path FROM files ORDER BY id").fetchall() == [(str(p),) for p in sources]
+        assert conn.execute("SELECT operation, state FROM execution_journal ORDER BY id").fetchall() == [("copy", "success")] * 3
+
+
+def test_copy_batch_stops_after_copy_failure(batch, monkeypatch):
+    db, root, sources, targets, _, _ = batch
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE actions SET action='copy'")
+    approval = build_execution_plan(db, [root])["plan_hash"]
+    copy = engine._copy_across
+    calls = []
+    def fail_second(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise OSError("injected copy failure")
+        return copy(*args, **kwargs)
+    monkeypatch.setattr(engine, "_copy_across", fail_second)
+    result = engine.execute_move_batch(db, [root], approval)
+    assert result["successful"] == [1] and result["unresolved"][0]["action_id"] == 2
+    assert result["unattempted"] == [3]
+    assert all(p.exists() for p in sources)
+    assert targets[0].read_bytes() == b"audio-1" and not targets[2].exists()
+
+
+def test_real_cross_filesystem_copy(batch):
+    db, root, sources, _, _, _ = batch
+    with tempfile.TemporaryDirectory(prefix="pedro-copy-", dir="/dev/shm") as directory:
+        other = Path(directory)
+        if os.stat(root).st_dev == os.stat(other).st_dev:
+            pytest.skip("same filesystem")
+        with sqlite3.connect(db) as conn:
+            conn.execute("UPDATE actions SET action='copy'")
+            conn.execute("UPDATE actions SET dst_path=? WHERE id=2", (str(other / "track-2.wav"),))
+        approval = build_execution_plan(db, [root, other])["plan_hash"]
+        assert engine.execute_move_batch(db, [root, other], approval)["successful"] == [1, 2, 3]
+        assert (other / "track-2.wav").read_bytes() == sources[1].read_bytes() == b"audio-2"
+
+
 def test_intent_write_failure_stops_without_mutation(batch, monkeypatch):
     db, root, sources, targets, approval, _ = batch
     def fail(*args, **kwargs):

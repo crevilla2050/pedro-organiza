@@ -1,0 +1,7 @@
+# Export execution limitations
+
+Export preview and apply accept an existing JSON preset with a target root and a supported `{artist}`, `{album}`, `{track}`, `{title}` layout. The pattern must remain relative and contained within the export root. The export root must be within an explicitly supplied existing authorized root. Source and destination roots must be supplied to preview and apply identically; the preview hash binds the paths, file identities and content.
+
+The executable export currently selects files not marked for deletion and not quarantined. Preset filters other than this default are unsupported and rejected. Album-art copying, target deletion, incremental reconciliation, and other enabled options are unsupported and rejected rather than silently ignored. Existing destination files and collisions are rejected. The layout must explicitly include the desired filename extension.
+
+The documented Linux, metadata, filesystem and exclusive-writer constraints in `move-safety.md` also apply to COPY. Export-generated actions use `export_pending` while in progress and are excluded from ordinary library apply plans. An interruption may leave a temporary file, an `export_pending` action and unresolved journal intent; the journal records the temporary path. There is no automatic recovery or stale-lock removal. Inspect before acting. Original source files and canonical database paths are retained.
