@@ -55,30 +55,21 @@ def _normalize_tag_name(name: str) -> str:
 
 # ===================== SCHEMA =====================
 
-def ensure_tag_tables(c: sqlite3.Cursor):
-    """
-    Create tag tables if they do not exist.
-    Safe to run multiple times.
-    """
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS tags (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL UNIQUE,
-            color TEXT,
-            created_at TEXT NOT NULL
+def ensure_tag_tables(c):
+    """Require authoritative tables without modifying the schema."""
+    tables = {
+        row[0]
+        for row in c.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
         )
-    """)
+    }
 
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS tag_assignments (
-            tag_id INTEGER NOT NULL,
-            entity_type TEXT NOT NULL,
-            entity_id INTEGER NOT NULL,
-            created_at TEXT NOT NULL,
-            PRIMARY KEY (tag_id, entity_type, entity_id),
-            FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE
+    missing = set(('tags', 'tag_assignments')) - tables
+
+    if missing:
+        raise RuntimeError(
+            f"Required schema tables missing: {sorted(missing)}"
         )
-    """)
 
 # ===================== TAG CRUD =====================
 

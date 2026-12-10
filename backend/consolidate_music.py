@@ -46,7 +46,6 @@ from pathlib import Path
 from mutagen import File as MutagenFile
 from dotenv import load_dotenv
 from backend.normalization import normalize_text
-from backend.db_migrations import run_migrations
 from backend.scan_finalize import finalize_scan
 from backend.container_detection import detect_container_from_header
 
@@ -365,21 +364,17 @@ def hash_image_bytes(data: bytes) -> str:
 # ================= DATABASE HELPERS =================
 
 def ensure_column(c, table, column, ddl):
-    """Add a column to `table` when it does not exist.
+    """Require an existing column without altering the schema."""
+    cols = {
+        row[1]
+        for row in c.execute(f"PRAGMA table_info({table})")
+    }
 
-    This performs a safe, minimal schema migration by checking the
-    existing columns via `PRAGMA table_info`. It is intentionally
-    permissive: if the column exists nothing happens, which means this
-    function is idempotent and safe to call on every startup.
-    """
-
-    cols = [r["name"] for r in c.execute(f"PRAGMA table_info({table})")]
     if column not in cols:
-        log({
-            "key": MSG_SCHEMA_UPGRADE_ADD_COLUMN,
-            "params": {"table": table, "column": column}
-        })
-        c.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+        raise RuntimeError(
+            f"Required schema column missing: {table}.{column}"
+        )
+
 
 def ensure_export_columns(c):
     ensure_column(c, "files", "export_name_cache", "export_name_cache TEXT")
@@ -414,131 +409,15 @@ def ensure_metadata_columns(c):
 
 
 def ensure_alias_views(c):
-    # --- Signal A: SHA-256 ---
-    c.execute("""
-        CREATE VIEW IF NOT EXISTS alias_pairs_sha256 AS
-        SELECT
-            f1.id AS file_id,
-            f2.id AS other_file_id,
-            'sha256' AS signal_type,
-            1.0 AS strength
-        FROM files f1
-        JOIN files f2
-          ON f1.sha256 = f2.sha256
-         AND f1.id < f2.id
-        WHERE f1.sha256 IS NOT NULL
-    """)
+    """Delegate alias schema assertions to the shared implementation."""
+    from backend.db_views import ensure_alias_views as require_views
 
-    # --- Signal B: Fingerprint ---
-    c.execute("""
-        CREATE VIEW IF NOT EXISTS alias_pairs_fingerprint AS
-        SELECT
-            f1.id AS file_id,
-            f2.id AS other_file_id,
-            'fingerprint' AS signal_type,
-            0.9 AS strength
-        FROM files f1
-        JOIN files f2
-          ON f1.fingerprint = f2.fingerprint
-         AND f1.id < f2.id
-        WHERE f1.fingerprint IS NOT NULL
-    """)
+    require_views(c)
 
-    # --- Signal C: Artist + Title ---
-    c.execute("""
-        CREATE VIEW IF NOT EXISTS alias_pairs_artist_title AS
-        SELECT
-            f1.id AS file_id,
-            f2.id AS other_file_id,
-            'artist_title' AS signal_type,
-            0.6 AS strength
-        FROM files f1
-        JOIN files f2
-          ON f1.artist_norm = f2.artist_norm
-         AND f1.title_norm = f2.title_norm
-         AND f1.id < f2.id
-        WHERE f1.artist_norm != ''
-          AND f1.title_norm != ''
-    """)
-
-    # --- Signal D: Album + Title ---
-    c.execute("""
-        CREATE VIEW IF NOT EXISTS alias_pairs_album_title AS
-        SELECT
-            f1.id AS file_id,
-            f2.id AS other_file_id,
-            'album_title' AS signal_type,
-            0.4 AS strength
-        FROM files f1
-        JOIN files f2
-          ON f1.album_norm = f2.album_norm
-         AND f1.title_norm = f2.title_norm
-         AND f1.id < f2.id
-        WHERE f1.album_norm != ''
-          AND f1.title_norm != ''
-    """)
-
-    # --- Union of all signals ---
-    c.execute("""
-        CREATE VIEW IF NOT EXISTS alias_pairs_all AS
-        SELECT * FROM alias_pairs_sha256
-        UNION ALL
-        SELECT * FROM alias_pairs_fingerprint
-        UNION ALL
-        SELECT * FROM alias_pairs_artist_title
-        UNION ALL
-        SELECT * FROM alias_pairs_album_title
-    """)
-
-    # --- Converged confidence ---
-    c.execute("""
-        CREATE VIEW IF NOT EXISTS alias_pair_confidence AS
-        SELECT
-            file_id,
-            other_file_id,
-            COUNT(*) AS signal_count,
-            SUM(strength) AS confidence_score
-        FROM alias_pairs_all
-        GROUP BY file_id, other_file_id
-    """)
-
-    # --- Strong edges (used by cluster explorer) ---
-    c.execute("""
-        CREATE VIEW IF NOT EXISTS alias_strong_edges AS
-        SELECT
-            file_id,
-            other_file_id,
-            signal_count,
-            confidence_score
-        FROM alias_pair_confidence
-        WHERE signal_count >= 2
-           OR confidence_score >= 1.5
-    """)
-
-    # --- Strong edges WITH signal types (for analysis) ---
-    c.execute("""
-        CREATE VIEW IF NOT EXISTS alias_edges_with_signals AS
-        SELECT
-            p.file_id,
-            p.other_file_id,
-            p.signal_type,
-            p.strength
-        FROM alias_pairs_all p
-        JOIN alias_strong_edges s
-          ON (
-               (p.file_id = s.file_id AND p.other_file_id = s.other_file_id)
-            OR (p.file_id = s.other_file_id AND p.other_file_id = s.file_id)
-          );
-    """)
 
 def ensure_mark_delete_column(c):
-    cols = [r[1] for r in c.execute("PRAGMA table_info(files)").fetchall()]
-    if "mark_delete" not in cols:
-        log("Adding mark_delete column to files table")
-        c.execute("""
-            ALTER TABLE files
-            ADD COLUMN mark_delete INTEGER DEFAULT 0
-        """)
+    ensure_column(c, "files", "mark_delete", "mark_delete INTEGER DEFAULT 0")
+
 
 def ensure_genres_columns(c):
     """
@@ -552,34 +431,21 @@ def ensure_genres_columns(c):
     )
 
 def ensure_export_tables(c):
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS export_runs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            preset_name TEXT NOT NULL,
-            preset_hash TEXT NOT NULL,
-            target_root TEXT NOT NULL,
-            file_count INTEGER NOT NULL,
-            total_bytes INTEGER NOT NULL,
-            deterministic_hash TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            dry_run INTEGER DEFAULT 0
+    """Require the authoritative export tables."""
+    tables = {
+        row[0]
+        for row in c.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
         )
-    """)
+    }
 
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS export_files (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            export_run_id INTEGER NOT NULL,
-            file_id INTEGER NOT NULL,
-            src_path TEXT NOT NULL,
-            dst_path TEXT NOT NULL,
-            sha256 TEXT NOT NULL,
-            size_bytes INTEGER NOT NULL,
-            status TEXT DEFAULT 'planned',
-            FOREIGN KEY(export_run_id) REFERENCES export_runs(id),
-            FOREIGN KEY(file_id) REFERENCES files(id)
+    missing = {"export_runs", "export_files"} - tables
+
+    if missing:
+        raise RuntimeError(
+            f"Required export tables missing: {sorted(missing)}"
         )
-    """)
+
 
 def normalize_file_row(c, file_id):
     """Compute and persist normalized textual fields for a file.
@@ -626,195 +492,40 @@ def normalize_file_row(c, file_id):
 # ================= DATABASE =================
 
 def create_db(db_path):
-    """Create the SQLite schema used by the consolidation pipeline."""
+    """Initialize an empty database or validate an existing one."""
+
+    from backend.db_schema import (
+        initialize_schema,
+        validate_schema,
+    )
 
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    c = conn.cursor()
 
-    # ================= CORE SCHEMA =================
-    c.executescript("""
-    PRAGMA foreign_keys = ON;
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
 
-    CREATE TABLE IF NOT EXISTS files (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        original_path TEXT UNIQUE,
-        sha256 TEXT,
-        size_bytes INTEGER,
-        detected_container TEXT,
-        artist TEXT,
-        album_artist TEXT,
-        album TEXT,
-        title TEXT,
-        track TEXT,
-        genre TEXT,
-        duration REAL,
-        bitrate INTEGER,
-        fingerprint TEXT,
-        is_compilation INTEGER DEFAULT 0,
-        recommended_path TEXT,
-        lifecycle_state TEXT DEFAULT 'new',
-        first_seen TEXT,
-        last_update TEXT,
-        notes TEXT,
-        mark_delete INTEGER DEFAULT 0,
-        quarantined_path TEXT,
-        quarantined_at TEXT,
-        delete_mode TEXT DEFAULT 'quarantine'
-    );
+        if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+            raise RuntimeError("Could not enable foreign keys")
 
-    CREATE TABLE IF NOT EXISTS export_runs (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        preset_name TEXT NOT NULL,
-        preset_hash TEXT NOT NULL,
-        target_root TEXT NOT NULL,
-        file_count INTEGER NOT NULL,
-        total_bytes INTEGER NOT NULL,
-        deterministic_hash TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        dry_run INTEGER DEFAULT 0
-    );
+        existing = conn.execute("""
+            SELECT name
+            FROM sqlite_master
+            WHERE name NOT LIKE 'sqlite_%'
+            AND type IN ('table', 'view', 'index', 'trigger')
+            LIMIT 1
+        """).fetchone()
 
-    CREATE TABLE IF NOT EXISTS export_files (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        export_run_id INTEGER NOT NULL,
-        file_id INTEGER NOT NULL,
-        src_path TEXT NOT NULL,
-        dst_path TEXT NOT NULL,
-        sha256 TEXT NOT NULL,
-        size_bytes INTEGER NOT NULL,
-        status TEXT DEFAULT 'planned',
-        FOREIGN KEY(export_run_id) REFERENCES export_runs(id),
-        FOREIGN KEY(file_id) REFERENCES files(id)
-    );
+        if existing is None:
+            initialize_schema(conn)
+        else:
+            validate_schema(conn)
 
-    CREATE TABLE IF NOT EXISTS album_art (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        album_artist TEXT,
-        album TEXT,
-        is_compilation INTEGER DEFAULT 0,
-        image_hash TEXT,
-        source TEXT,
-        confidence REAL,
-        mime TEXT,
-        width INTEGER,
-        height INTEGER,
-        created_at TEXT NOT NULL
-    );
+        return conn
 
-    CREATE TABLE IF NOT EXISTS actions (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        file_id INTEGER NOT NULL,
-        action TEXT NOT NULL,
-        src_path TEXT NOT NULL,
-        dst_path TEXT,
-        status TEXT DEFAULT 'pending',
-        error TEXT,
-        created_at TEXT NOT NULL,
-        applied_at TEXT,
-        FOREIGN KEY(file_id) REFERENCES files(id)
-    );
-
-    CREATE TABLE IF NOT EXISTS genres (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL UNIQUE,
-        normalized_name TEXT NOT NULL UNIQUE,
-        source TEXT DEFAULT 'user',
-        created_at TEXT NOT NULL,
-        active INTEGER DEFAULT 1
-    );
-
-    CREATE TABLE IF NOT EXISTS genre_mappings (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        raw_token TEXT NOT NULL,
-        normalized_token TEXT NOT NULL UNIQUE,
-        genre_id INTEGER,
-        source TEXT DEFAULT 'user',
-        created_at TEXT NOT NULL,
-        FOREIGN KEY (genre_id) REFERENCES genres(id)
-    );
-
-    CREATE TABLE IF NOT EXISTS file_genres (
-        file_id INTEGER NOT NULL,
-        genre_id INTEGER NOT NULL,
-        source TEXT DEFAULT 'tag',
-        confidence REAL DEFAULT 1.0,
-        created_at TEXT NOT NULL,
-        PRIMARY KEY (file_id, genre_id),
-        FOREIGN KEY (file_id) REFERENCES files(id),
-        FOREIGN KEY (genre_id) REFERENCES genres(id)
-    );
-                    
-    CREATE TABLE IF NOT EXISTS pedro_environment (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        source_root TEXT,
-        library_root TEXT,
-        schema_version INTEGER NOT NULL,
-        created_at TEXT NOT NULL,
-        last_update TEXT NOT NULL
-    );
-                    
-    CREATE TABLE IF NOT EXISTS tags (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL UNIQUE,
-        normalized_name TEXT NOT NULL UNIQUE,
-        source TEXT DEFAULT 'user',
-        created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS file_tags (
-        file_id INTEGER NOT NULL,
-        tag_id INTEGER NOT NULL,
-        source TEXT DEFAULT 'user',
-        created_at TEXT NOT NULL,
-        PRIMARY KEY (file_id, tag_id),
-        FOREIGN KEY (file_id) REFERENCES files(id),
-        FOREIGN KEY (tag_id) REFERENCES tags(id)
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_tags_norm ON tags(normalized_name);
-    CREATE INDEX IF NOT EXISTS idx_file_tags_file ON file_tags(file_id);
-    CREATE INDEX IF NOT EXISTS idx_file_tags_tag ON file_tags(tag_id);
-
-    CREATE INDEX IF NOT EXISTS idx_genres_norm ON genres(normalized_name);
-    CREATE INDEX IF NOT EXISTS idx_file_genres_file ON file_genres(file_id);
-    CREATE INDEX IF NOT EXISTS idx_file_genres_genre ON file_genres(genre_id);
-    CREATE INDEX IF NOT EXISTS idx_genre_mappings_norm ON genre_mappings(normalized_token);
-    CREATE INDEX IF NOT EXISTS idx_genres_active ON genres(active);
-    CREATE INDEX IF NOT EXISTS idx_files_lifecycle ON files(lifecycle_state);
-    CREATE INDEX IF NOT EXISTS idx_files_size ON files(size_bytes);
-    CREATE INDEX IF NOT EXISTS idx_export_runs_hash ON export_runs(deterministic_hash);
-    CREATE INDEX IF NOT EXISTS idx_export_files_run ON export_files(export_run_id);
-    CREATE INDEX IF NOT EXISTS idx_export_files_file ON export_files(file_id);
-    """)
-
-    # Existing additive migrations (your helpers)
-    ensure_metadata_columns(c)
-    ensure_export_columns(c)
-    ensure_normalized_columns(c)
-    ensure_genres_columns(c)
-    ensure_alias_views(c)
-    ensure_mark_delete_column(c)
-    ensure_export_tables(c)
-
-    # --- Ensure pedro_environment row exists ---
-    row = c.execute(
-        "SELECT id FROM pedro_environment WHERE id = 1"
-    ).fetchone()
-
-    if not row:
-        now = utcnow()
-        c.execute("""
-            INSERT INTO pedro_environment
-            (id, source_root, library_root, schema_version, created_at, last_update)
-            VALUES (1, NULL, NULL, 1, ?, ?)
-        """, (now, now))
-
-    # ================= NEW: RUN MIGRATIONS =================
-    run_migrations(conn)
-
-    conn.commit()
-    return conn
+    except BaseException:
+        conn.close()
+        raise
 
 # ================= FINGERPRINT =================
 
@@ -985,175 +696,178 @@ def analyze_files(
     if db_mode not in ALLOWED_DB_MODES:
         raise RuntimeError(f"Invalid db_mode: {db_mode}")
 
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    c = conn.cursor()
+    from backend.lock_service import acquire_lock, release_lock
 
-    # Ensure detected_container column exists (late additive schema)
-    from backend.db_schema_helpers import ensure_column
-    # Only ensure column if files table exists
-    tables = {r[0] for r in c.execute(
-        "SELECT name FROM sqlite_master WHERE type='table'"
-    )}
-    if "files" in tables:
-        ensure_column(c, "files", "detected_container", "detected_container TEXT")
-
-    # ---------------- MULTI-LIBRARY ----------------
-    library_id = None
-    if src:
-        try:
-            library_id = get_or_create_library(conn, src)
-        except Exception:
-            library_id = None
-
-    now = utcnow()
-    scan_started_at = now
-
-    # Persist environment roots
-    if db_mode in ("full", "schema-only", "db-update-only"):
-        c.execute("""
-            UPDATE pedro_environment
-            SET
-                source_root = COALESCE(?, source_root),
-                library_root = COALESCE(?, library_root),
-                last_update = ?
-            WHERE id = 1
-        """, (
-            os.path.abspath(src) if src else None,
-            os.path.abspath(lib) if lib else None,
-            now,
-        ))
-
-    # Schema-only mode
-    if db_mode == "schema-only":
-        log("Schema migration only — no file scanning")
-        conn.commit()
-        conn.close()
-        return
-
-    if not src:
-        raise RuntimeError("src must be provided for db_mode = " + db_mode)
-
-    audio_list = [p for p in Path(src).rglob("*") if is_audio_file(p)]
-    log({"key": MSG_FOUND_AUDIO_FILES, "params": {"count": len(audio_list)}})
-
-    for p in maybe_progress(audio_list, "Analyzing", progress):
-        meta = extract_tags(p)
-
-        sha = sha256_file(p) if db_mode != "db-update-only" else None
-        fp = compute_fingerprint(p) if (with_fingerprint and db_mode == "full") else None
-        rec = recommended_path_for(lib, meta, p.suffix) if db_mode == "full" else None
-        now = utcnow()
-        detected_container = detect_container_from_header(str(p))
-
-        row = c.execute(
-            "SELECT id, lifecycle_state FROM files WHERE original_path=?",
-            (str(p),)
-        ).fetchone()
-
-        if row:
-            is_new = False
-        else:
-            is_new = True
-
-        sql = """ INSERT INTO files (
-            original_path, sha256, size_bytes,
-            artist, album_artist, album, title,
-            track, track_total,
-            disc, disc_total,
-            genre, composer, year, bpm, comment, lyrics, publisher,
-            duration, bitrate, fingerprint,
-            is_compilation, recommended_path,
-            lifecycle_state,
-            first_seen, last_update,
-            notes
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(original_path) DO UPDATE SET
-        sha256 = COALESCE(excluded.sha256, sha256),
-        size_bytes = COALESCE(excluded.size_bytes, size_bytes),
-        last_update = excluded.last_update
-        """
-
-        insert_values = (
-            str(p),
-            sha,
-            p.stat().st_size,
-            meta["artist"],
-            meta["album_artist"],
-            meta["album"],
-            meta["title"],
-            meta["track"],
-            meta["track_total"],
-            meta["disc"],
-            meta["disc_total"],
-            meta.get("genre"),
-            meta.get("composer"),
-            meta.get("year"),
-            meta.get("bpm"),
-            meta.get("comment"),
-            meta.get("lyrics"),
-            meta.get("publisher"),
-            meta["duration"],
-            meta["bitrate"],
-            fp,
-            meta["is_compilation"],
-            rec,
-            lifecycle_state,
-            now,
-            now,
-            None,
-        )
-
-        c.execute(sql, insert_values)
-
-        file_id = c.execute(
-            "SELECT id FROM files WHERE original_path=?",
-            (str(p),)
-        ).fetchone()[0]
-
-        # ---------------- STORE DETECTED CONTAINER ----------------
-        if detected_container and detected_container != "":
-            c.execute("""
-                UPDATE files
-                SET detected_container = COALESCE(detected_container, ?)
-                WHERE id = ?
-            """, (detected_container, file_id))
-
-        # ---------------- MULTI-LIBRARY LINK ----------------
-        if library_id:
-            link_file_to_library(conn, file_id, library_id)
-
-        # Normalize
-        normalize_file_row(c, file_id)
-
-        # Create move actions
-        if is_new and db_mode == "full" and create_actions:
-            c.execute("""
-                INSERT INTO actions (
-                    file_id, action, src_path, dst_path, created_at
-                )
-                VALUES (?, 'move', ?, ?, ?)
-            """, (file_id, str(p), rec, now))
-
-        # Album art placeholder
-        if search_covers and db_mode == "full":
-            file_row = c.execute("""
-                SELECT album_artist, album, is_compilation
-                FROM files WHERE id=?
-            """, (file_id,)).fetchone()
-            # ingest_album_art_for_file(...)
-
-    # ---------------- FINALIZE SCAN ----------------
+    lock = acquire_lock("apply")
     try:
-        if library_id:
-            finalize_scan(conn, library_id, scan_started_at)
-    except Exception as e:
-        log(f"[Pedro] Scan finalize warning: {e}")
+        conn = create_db(db_path)
+        try:
+            c = conn.cursor()
 
-    conn.commit()
-    conn.close()
-    log(MSG_ANALYSIS_COMPLETE)
+            # Ensure detected_container column exists (late additive schema)
+            from backend.db_schema_helpers import ensure_column
+            # Only ensure column if files table exists
+            tables = {r[0] for r in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )}
+            if "files" in tables:
+                ensure_column(c, "files", "detected_container", "detected_container TEXT")
+
+            # ---------------- MULTI-LIBRARY ----------------
+            library_id = None
+            if src:
+                library_id = get_or_create_library(conn, src)
+
+            now = utcnow()
+            scan_started_at = now
+
+            # Persist environment roots
+            if db_mode in ("full", "schema-only", "db-update-only"):
+                c.execute("""
+                    UPDATE pedro_environment
+                    SET
+                        source_root = COALESCE(?, source_root),
+                        library_root = COALESCE(?, library_root),
+                        last_update = ?
+                    WHERE id = 1
+                """, (
+                    os.path.abspath(src) if src else None,
+                    os.path.abspath(lib) if lib else None,
+                    now,
+                ))
+
+            # Schema-only mode
+            if db_mode == "schema-only":
+                log("Schema migration only — no file scanning")
+                conn.commit()
+                return
+
+            if not src:
+                raise RuntimeError("src must be provided for db_mode = " + db_mode)
+
+            audio_list = [p for p in Path(src).rglob("*") if is_audio_file(p)]
+            log({"key": MSG_FOUND_AUDIO_FILES, "params": {"count": len(audio_list)}})
+
+            for p in maybe_progress(audio_list, "Analyzing", progress):
+                meta = extract_tags(p)
+
+                sha = sha256_file(p) if db_mode != "db-update-only" else None
+                fp = compute_fingerprint(p) if (with_fingerprint and db_mode == "full") else None
+                rec = recommended_path_for(lib, meta, p.suffix) if db_mode == "full" else None
+                now = utcnow()
+                detected_container = detect_container_from_header(str(p))
+
+                row = c.execute(
+                    "SELECT id, lifecycle_state FROM files WHERE original_path=? AND bool_exists=1",
+                    (str(p),)
+                ).fetchone()
+
+                if row:
+                    is_new = False
+                else:
+                    is_new = True
+
+                sql = """ INSERT INTO files (
+                    original_path, sha256, size_bytes,
+                    artist, album_artist, album, title,
+                    track, track_total,
+                    disc, disc_total,
+                    genre, composer, year, bpm, comment, lyrics, publisher,
+                    duration, bitrate, fingerprint,
+                    is_compilation, recommended_path,
+                    lifecycle_state,
+                    first_seen, last_update,
+                    notes
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(original_path) WHERE bool_exists=1 DO UPDATE SET
+                sha256 = COALESCE(excluded.sha256, sha256),
+                size_bytes = COALESCE(excluded.size_bytes, size_bytes),
+                last_update = excluded.last_update
+                """
+
+                insert_values = (
+                    str(p),
+                    sha,
+                    p.stat().st_size,
+                    meta["artist"],
+                    meta["album_artist"],
+                    meta["album"],
+                    meta["title"],
+                    meta["track"],
+                    meta["track_total"],
+                    meta["disc"],
+                    meta["disc_total"],
+                    meta.get("genre"),
+                    meta.get("composer"),
+                    meta.get("year"),
+                    meta.get("bpm"),
+                    meta.get("comment"),
+                    meta.get("lyrics"),
+                    meta.get("publisher"),
+                    meta["duration"],
+                    meta["bitrate"],
+                    fp,
+                    meta["is_compilation"],
+                    rec,
+                    lifecycle_state,
+                    now,
+                    now,
+                    None,
+                )
+
+                c.execute(sql, insert_values)
+
+                file_id = c.execute(
+                    "SELECT id FROM files WHERE original_path=? AND bool_exists=1",
+                    (str(p),)
+                ).fetchone()[0]
+
+                # ---------------- STORE DETECTED CONTAINER ----------------
+                if detected_container and detected_container != "":
+                    c.execute("""
+                        UPDATE files
+                        SET detected_container = COALESCE(detected_container, ?)
+                        WHERE id = ?
+                    """, (detected_container, file_id))
+
+                # ---------------- MULTI-LIBRARY LINK ----------------
+                if library_id:
+                    link_file_to_library(conn, file_id, library_id)
+
+                # Normalize
+                normalize_file_row(c, file_id)
+
+                # Create move actions
+                if is_new and db_mode == "full" and create_actions:
+                    c.execute("""
+                        INSERT INTO actions (
+                            file_id, action, src_path, dst_path, created_at
+                        )
+                        VALUES (?, 'move', ?, ?, ?)
+                    """, (file_id, str(p), rec, now))
+
+                # Album art placeholder
+                if search_covers and db_mode == "full":
+                    file_row = c.execute("""
+                        SELECT album_artist, album, is_compilation
+                        FROM files WHERE id=?
+                    """, (file_id,)).fetchone()
+                    # ingest_album_art_for_file(...)
+
+            # ---------------- FINALIZE SCAN ----------------
+            if library_id:
+                finalize_scan(conn, library_id, scan_started_at)
+
+            conn.commit()
+            log(MSG_ANALYSIS_COMPLETE)
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+    finally:
+        release_lock(lock)
 
 # ================= CLI =================
 

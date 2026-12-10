@@ -9,40 +9,198 @@ import {
 
 const PlaybackContext = createContext(null);
 
+const API_BASE =
+  import.meta.env.VITE_API_BASE || "http://127.0.0.1:8000";
+
+const DATABASE_UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+function normalizeTrack(track) {
+  if (
+    !track ||
+    !Number.isSafeInteger(track.id) ||
+    track.id <= 0 ||
+    typeof track.database_id !== "string" ||
+    !DATABASE_UUID.test(track.database_id)
+  ) {
+    return null;
+  }
+
+  return {
+    database_id: track.database_id,
+    id: track.id,
+  };
+}
+
+export function sameTrack(left, right) {
+  return !!(
+    left &&
+    right &&
+    left.id === right.id &&
+    left.database_id === right.database_id
+  );
+}
+
+function trackUrl(track) {
+  const params = new URLSearchParams({
+    database_id: track.database_id,
+  });
+
+  return `${API_BASE}/audio/${track.id}?${params}`;
+}
+
 export function PlaybackProvider({ children }) {
   const audioRef = useRef(null);
+  const diagnosticGeneration = useRef(0);
+
+  const [playbackGeneration, setPlaybackGeneration] =
+    useState(0);
+
+  const invalidateDiagnostics = useCallback(() => {
+    diagnosticGeneration.current += 1;
+  }, []);
+
+  const restartPlayback = useCallback(() => {
+    invalidateDiagnostics();
+    setPlaybackGeneration(generation => generation + 1);
+  }, [invalidateDiagnostics]);
 
   /* ===================== STATE ===================== */
 
-  const [queue, setQueue] = useState([]);       // array of track IDs
+  const [queue, setQueue] = useState([]); // catalog-bound tracks
   const [currentIndex, setCurrentIndex] = useState(-1);
+  const currentIndexRef = useRef(-1);
+
+  const updateCurrentIndex = useCallback(index => {
+    currentIndexRef.current = index;
+    setCurrentIndex(index);
+  }, []);
   const [playing, setPlaying] = useState(false);
+  const [playbackError, setPlaybackError] = useState(null);
 
   // preview = true means "do not affect queue navigation"
-  const [previewTrackId, setPreviewTrackId] = useState(null);
+  const [previewTrack, setPreviewTrack] = useState(null);
 
-  const currentTrackId =
-    previewTrackId ??
+  const currentTrack =
+    previewTrack ??
     (currentIndex >= 0 ? queue[currentIndex] : null);
 
   /* ===================== AUDIO LIFECYCLE ===================== */
 
-  useEffect(() => {
-    if (!audioRef.current) return;
+  const audioUrl = currentTrack ? trackUrl(currentTrack) : null;
 
-    if (!currentTrackId) {
-      audioRef.current.pause();
-      audioRef.current.src = "";
-      return;
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    const controller = new AbortController();
+    const generation = diagnosticGeneration.current;
+
+    const isCurrent = () =>
+      active &&
+      !controller.signal.aborted &&
+      generation === diagnosticGeneration.current;
+
+    let active = true;
+    let diagnosing = false;
+
+    const onError = async () => {
+      if (!isCurrent() || !audioUrl || diagnosing) return;
+
+      diagnosing = true;
+      audio.pause();
+      setPlaying(false);
+      setPlaybackError("Audio playback failed.");
+
+      try {
+        const response = await fetch(audioUrl, {
+          headers: { Range: "bytes=0-0" },
+          signal: controller.signal,
+          cache: "no-store",
+        });
+
+        if (response.ok) {
+          await response.body?.cancel();
+          return;
+        }
+
+        const payload = await response.json();
+        if (!isCurrent()) return;
+
+        const detail = payload.detail;
+
+        if (
+          response.status === 409 &&
+          detail?.code === 909 &&
+          detail?.error === "OUT_OF_SCOPE"
+        ) {
+          setPlaybackError(
+            `Exception 909: OUT OF SCOPE — ${
+              detail.message || "Catalog identity mismatch."
+            }`
+          );
+        } else {
+          setPlaybackError(
+            typeof detail === "string"
+              ? `Playback error: ${detail}`
+              : `Playback error: HTTP ${response.status}`
+          );
+        }
+      } catch {
+        // Preserve the generic error when diagnosis is unavailable.
+      } finally {
+        diagnosing = false;
+      }
+    };
+
+    audio.pause();
+    setPlaybackError(null);
+
+    if (!audioUrl) {
+      audio.removeAttribute("src");
+      audio.load();
+    } else {
+      audio.addEventListener("error", onError);
+      audio.src = audioUrl;
+      audio.load();
     }
 
-    audioRef.current.src =
-      `${import.meta.env.VITE_API_BASE || "http://127.0.0.1:8000"}/audio/${currentTrackId}`;
+    return () => {
+      active = false;
+      controller.abort();
+      audio.removeEventListener("error", onError);
+      audio.pause();
+    };
+  }, [audioUrl, playbackGeneration]);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio || !audioUrl) return;
+
+    let active = true;
+    const generation = diagnosticGeneration.current;
 
     if (playing) {
-      audioRef.current.play().catch(() => {});
+      audio.play().catch(error => {
+        if (
+          !active ||
+          generation !== diagnosticGeneration.current ||
+          error.name === "AbortError"
+        ) return;
+
+        setPlaying(false);
+        setPlaybackError(
+          previous => previous || "Audio playback failed."
+        );
+      });
+    } else {
+      audio.pause();
     }
-  }, [currentTrackId, playing]);
+
+    return () => {
+      active = false;
+    };
+  }, [audioUrl, playbackGeneration, playing]);
 
   /* ===================== COMMANDS ===================== */
 
@@ -55,42 +213,79 @@ export function PlaybackProvider({ children }) {
   }, []);
 
   const playTrack = useCallback(
-    (id, { preview = false } = {}) => {
+    (reference, { preview = false } = {}) => {
+      const track = normalizeTrack(reference);
+
+      if (!track) {
+        invalidateDiagnostics();
+        audioRef.current?.pause();
+        setPlaying(false);
+        setPlaybackError("Playback error: INVALID_TRACK_REFERENCE");
+        return;
+      }
+
+      setPlaybackError(null);
+
       if (preview) {
-        setPreviewTrackId(id);
+        restartPlayback();
+        setPreviewTrack(track);
         setPlaying(true);
         return;
       }
 
-      const index = queue.indexOf(id);
+      const index = queue.findIndex(item => sameTrack(item, track));
       if (index !== -1) {
-        setPreviewTrackId(null);
-        setCurrentIndex(index);
+        restartPlayback();
+        setPreviewTrack(null);
+        updateCurrentIndex(index);
         setPlaying(true);
       }
     },
-    [queue]
+    [
+      queue,
+      invalidateDiagnostics,
+      restartPlayback,
+      updateCurrentIndex,
+    ]
   );
 
   const stopPreview = useCallback(() => {
-    setPreviewTrackId(null);
-  }, []);
+    if (previewTrack) {
+      restartPlayback();
+      setPreviewTrack(null);
+    }
+  }, [previewTrack, restartPlayback]);
 
   const next = useCallback(() => {
-    if (previewTrackId) return;
+    if (previewTrack) return;
 
-    setCurrentIndex(i =>
-      i + 1 < queue.length ? i + 1 : i
-    );
-  }, [queue.length, previewTrackId]);
+    const index = currentIndexRef.current + 1;
+
+    if (index < queue.length) {
+      restartPlayback();
+      updateCurrentIndex(index);
+    }
+  }, [
+    queue.length,
+    previewTrack,
+    restartPlayback,
+    updateCurrentIndex,
+  ]);
 
   const prev = useCallback(() => {
-    if (previewTrackId) return;
+    if (previewTrack) return;
 
-    setCurrentIndex(i =>
-      i > 0 ? i - 1 : i
-    );
-  }, [previewTrackId]);
+    const index = currentIndexRef.current;
+
+    if (index > 0) {
+      restartPlayback();
+      updateCurrentIndex(index - 1);
+    }
+  }, [
+    previewTrack,
+    restartPlayback,
+    updateCurrentIndex,
+  ]);
 
   const seekBy = useCallback(seconds => {
     if (!audioRef.current) return;
@@ -101,14 +296,50 @@ export function PlaybackProvider({ children }) {
 
   /* ===================== QUEUE CONTROL ===================== */
 
-  const setPlaybackQueue = useCallback((ids, startId = null) => {
-    setQueue(ids);
+  const setPlaybackQueue = useCallback((references, start = null) => {
+    const tracks = Array.isArray(references)
+      ? references.map(normalizeTrack)
+      : null;
 
-    if (startId != null) {
-      const idx = ids.indexOf(startId);
-      if (idx !== -1) setCurrentIndex(idx);
+    const startTrack = start == null ? null : normalizeTrack(start);
+
+    if (
+      !tracks ||
+      tracks.some(track => track === null) ||
+      (start != null && !startTrack)
+    ) {
+      audioRef.current?.pause();
+      setPlaying(false);
+      invalidateDiagnostics();
+      setPlaybackError("Playback error: INVALID_QUEUE_REFERENCE");
+      return;
     }
-  }, []);
+
+    const index = startTrack
+      ? tracks.findIndex(track => sameTrack(track, startTrack))
+      : -1;
+
+    if (startTrack && index === -1) {
+      audioRef.current?.pause();
+      setPlaying(false);
+      invalidateDiagnostics();
+      setPlaybackError("Playback error: QUEUE_TRACK_NOT_FOUND");
+      return;
+    }
+
+    restartPlayback();
+    setPlaybackError(null);
+    setQueue(tracks);
+    updateCurrentIndex(index);
+
+    if (index === -1) {
+      setPlaying(false);
+    }
+  }, [
+    invalidateDiagnostics,
+    restartPlayback,
+    updateCurrentIndex,
+  ]);
 
   /* ===================== END OF TRACK ===================== */
 
@@ -117,8 +348,9 @@ export function PlaybackProvider({ children }) {
     if (!audio) return;
 
     const onEnded = () => {
-      if (previewTrackId) {
-        setPreviewTrackId(null);
+      if (previewTrack) {
+        restartPlayback();
+        setPreviewTrack(null);
         setPlaying(false);
       } else {
         next();
@@ -127,7 +359,7 @@ export function PlaybackProvider({ children }) {
 
     audio.addEventListener("ended", onEnded);
     return () => audio.removeEventListener("ended", onEnded);
-  }, [next, previewTrackId]);
+  }, [next, previewTrack, restartPlayback]);
 
   /* ===================== CONTEXT VALUE ===================== */
 
@@ -135,9 +367,10 @@ export function PlaybackProvider({ children }) {
     // state
     queue,
     currentIndex,
-    currentTrackId,
+    currentTrack,
     playing,
-    isPreviewing: !!previewTrackId,
+    playbackError,
+    isPreviewing: !!previewTrack,
 
     // commands
     play,

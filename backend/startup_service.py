@@ -19,9 +19,16 @@ from backend.normalization import normalize_text
 # -------------------------------------------------
 
 def _open_db(db_path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    return conn
+    """Open an existing database for inspection only."""
+    uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 def _table_exists(c, name: str) -> bool:
@@ -50,34 +57,36 @@ def _columns_in_table(c, table: str) -> List[str]:
 # -------------------------------------------------
 
 def inspect_pedro_db(db_path: str) -> Dict[str, Any]:
-    """
-    Inspect a candidate database without mutating it.
+    """Inspect database compatibility without modifying the database."""
+    from backend.db_schema import SCHEMA_VERSION, validate_schema
 
-    Returns structured information about:
-    - file validity
-    - core tables
-    - row counts
-    - missing columns
-    - missing alias views
-    - migration needs
-    """
-
-    result: Dict[str, Any] = {
+    result = {
         "is_valid_path": False,
         "is_valid_sqlite": False,
         "is_pedro_db": False,
+        "is_compatible": False,
+        "can_initialize": False,
         "tables": {},
         "counts": {},
-        "schema": {},
+        "schema": {
+            "expected_version": SCHEMA_VERSION,
+            "schema_version": None,
+            "existing_columns": [],
+            "missing_metadata_columns": [],
+            "missing_normalized_columns": [],
+            "missing_views": [],
+            "needs_migration": False,
+        },
+        "environment": None,
         "warnings": [],
     }
 
-    # ---------- Path checks ----------
     if not db_path:
         result["warnings"].append("NO_PATH_PROVIDED")
         return result
 
     p = Path(db_path)
+
     if not p.exists():
         result["warnings"].append("PATH_NOT_FOUND")
         return result
@@ -88,149 +97,102 @@ def inspect_pedro_db(db_path: str) -> Dict[str, Any]:
 
     result["is_valid_path"] = True
 
-    # ---------- SQLite open ----------
     try:
         conn = _open_db(db_path)
-        c = conn.cursor()
-    except Exception as e:
-        result["warnings"].append("NOT_SQLITE")
-        result["error"] = str(e)
+    except (sqlite3.Error, OSError) as exc:
+        result["warnings"].append("CANNOT_OPEN_DATABASE")
+        result["error"] = str(exc)
         return result
 
-    result["is_valid_sqlite"] = True
-
-    # ---------- Core Pedro tables ----------
-    core_tables = [
-        "files",
-        "actions",
-        "album_art",
-        "genres",
-        "file_genres",
-        "pedro_environment",
-    ]
-
-
-    tables_present = {}
-    for t in core_tables:
-        tables_present[t] = _table_exists(c, t)
-
-    result["tables"] = tables_present
-
-    if not tables_present.get("files"):
-        result["warnings"].append("MISSING_FILES_TABLE")
-        conn.close()
-        return result
-
-    # At minimum, a Pedro DB must have `files`
-    result["is_pedro_db"] = True
-
-    # ---------- Counts ----------
     try:
+        c = conn.cursor()
+
+        objects = c.execute("""
+            SELECT type, name
+            FROM sqlite_master
+            WHERE name NOT LIKE 'sqlite_%'
+        """).fetchall()
+
+        result["is_valid_sqlite"] = True
+
+        if not objects:
+            result["can_initialize"] = True
+            result["warnings"].append("EMPTY_DATABASE")
+            return result
+
+        core_tables = [
+            "files",
+            "actions",
+            "album_art",
+            "genres",
+            "file_genres",
+            "pedro_environment",
+        ]
+
+        result["tables"] = {
+            name: _table_exists(c, name)
+            for name in core_tables
+        }
+
+        if result["tables"]["pedro_environment"]:
+            try:
+                row = c.execute("""
+                    SELECT schema_version
+                    FROM pedro_environment
+                    WHERE id = 1
+                """).fetchone()
+
+                if row:
+                    result["schema"]["schema_version"] = row[0]
+
+            except sqlite3.Error:
+                result["warnings"].append(
+                    "CANNOT_READ_ENVIRONMENT"
+                )
+
+        try:
+            version = validate_schema(conn)
+        except RuntimeError as exc:
+            result["warnings"].append("INCOMPATIBLE_SCHEMA")
+            result["error"] = str(exc)
+            return result
+
+        result["is_pedro_db"] = True
+        result["is_compatible"] = True
+        result["schema"]["schema_version"] = version
+
+        result["schema"]["existing_columns"] = (
+            _columns_in_table(c, "files")
+        )
+
         result["counts"]["tracks"] = c.execute(
             "SELECT COUNT(*) FROM files"
         ).fetchone()[0]
-    except Exception:
-        result["counts"]["tracks"] = None
-        result["warnings"].append("CANNOT_COUNT_FILES")
 
-    if tables_present.get("actions"):
-        try:
-            result["counts"]["actions"] = c.execute(
-                "SELECT COUNT(*) FROM actions"
-            ).fetchone()[0]
-        except Exception:
-            result["counts"]["actions"] = None
+        result["counts"]["actions"] = c.execute(
+            "SELECT COUNT(*) FROM actions"
+        ).fetchone()[0]
 
-    # ---------- Column checks (files table) ----------
-    existing_columns = _columns_in_table(c, "files")
+        row = c.execute("""
+            SELECT source_root, library_root, database_id,
+                   schema_version, created_at, last_update
+            FROM pedro_environment
+            WHERE id = 1
+        """).fetchone()
 
-    expected_metadata_cols = [
-        "composer", "year", "bpm", "disc", "track_total",
-        "disc_total", "comment", "lyrics", "publisher"
-    ]
+        result["environment"] = dict(row)
 
-    expected_norm_cols = [
-        "artist_norm", "album_artist_norm",
-        "album_norm", "title_norm"
-    ]
+        return result
 
-    missing_metadata = [
-        col for col in expected_metadata_cols
-        if col not in existing_columns
-    ]
+    except sqlite3.Error as exc:
+        result["is_pedro_db"] = False
+        result["is_compatible"] = False
+        result["warnings"].append("DATABASE_INSPECTION_FAILED")
+        result["error"] = str(exc)
+        return result
 
-    missing_norm = [
-        col for col in expected_norm_cols
-        if col not in existing_columns
-    ]
-
-    # ---------- Alias views ----------
-    expected_views = [
-        "alias_pairs_sha256",
-        "alias_pairs_fingerprint",
-        "alias_pairs_artist_title",
-        "alias_pairs_album_title",
-        "alias_pairs_all",
-        "alias_pair_confidence",
-        "alias_strong_edges",
-        "alias_edges_with_signals",
-    ]
-
-    missing_views = [
-        v for v in expected_views
-        if not _view_exists(c, v)
-    ]
-
-    # ---------- Migration need summary ----------
-    needs_migration = bool(missing_metadata or missing_norm or missing_views)
-
-    result["schema"] = {
-        "existing_columns": existing_columns,
-        "missing_metadata_columns": missing_metadata,
-        "missing_normalized_columns": missing_norm,
-        "missing_views": missing_views,
-        "needs_migration": needs_migration,
-    }
-
-    if missing_metadata:
-        result["warnings"].append("MISSING_METADATA_COLUMNS")
-
-    if missing_norm:
-        result["warnings"].append("MISSING_NORMALIZED_COLUMNS")
-
-    if missing_views:
-        result["warnings"].append("MISSING_ALIAS_VIEWS")
-
-        # ---------- Environment (pedro_environment) ----------
-    environment = None
-    if tables_present.get("pedro_environment"):
-        try:
-            row = c.execute("""
-                SELECT
-                    source_root,
-                    library_root,
-                    schema_version,
-                    created_at,
-                    last_update
-                FROM pedro_environment
-                WHERE id = 1
-            """).fetchone()
-
-            if row:
-                environment = {
-                    "source_root": row["source_root"],
-                    "library_root": row["library_root"],
-                    "schema_version": row["schema_version"],
-                    "created_at": row["created_at"],
-                    "last_update": row["last_update"],
-                }
-        except Exception as e:
-            result["warnings"].append("CANNOT_READ_ENVIRONMENT")
-
-    result["environment"] = environment
-
-    conn.close()
-    return result
+    finally:
+        conn.close()
 
 
 # -------------------------------------------------
@@ -238,40 +200,19 @@ def inspect_pedro_db(db_path: str) -> Dict[str, Any]:
 # -------------------------------------------------
 
 def dry_run_migration(db_path: str) -> Dict[str, Any]:
-    """
-    Simulate what create_db() would add, without executing it.
-    """
-
+    """Compatibility report; automatic migrations are disabled."""
     info = inspect_pedro_db(db_path)
 
-    operations = []
-
-    schema = info.get("schema", {})
-
-    for col in schema.get("missing_metadata_columns", []):
-        operations.append({
-            "type": "ADD_COLUMN",
-            "table": "files",
-            "column": col,
-        })
-
-    for col in schema.get("missing_normalized_columns", []):
-        operations.append({
-            "type": "ADD_COLUMN",
-            "table": "files",
-            "column": col,
-        })
-
-    for view in schema.get("missing_views", []):
-        operations.append({
-            "type": "CREATE_VIEW",
-            "view": view,
-        })
-
     return {
-        "upgrade_needed": bool(operations),
-        "operations": operations,
+        "upgrade_needed": False,
+        "operations": [],
         "is_destructive": False,
+        "migration_supported": False,
+        "is_compatible": info["is_compatible"],
+        "can_initialize": info["can_initialize"],
+        "schema": info["schema"],
+        "warnings": info["warnings"],
+        "error": info.get("error"),
     }
 
 
@@ -280,22 +221,22 @@ def dry_run_migration(db_path: str) -> Dict[str, Any]:
 # -------------------------------------------------
 
 def activate_pedro_db(db_path: str) -> Dict[str, Any]:
-    """
-    Make this DB the active one:
-    - run create_db() to apply migrations
-    - update MUSIC_DB in .env
-    """
+    """Initialize or validate a database before making it active."""
+    if not db_path:
+        raise RuntimeError("NO_PATH_PROVIDED")
 
-    # Apply real migrations (idempotent)
-    conn = create_db(db_path)
+    resolved = str(Path(db_path).resolve())
+
+    conn = create_db(resolved)
     conn.close()
 
-    # Update .env
-    _update_env("MUSIC_DB", str(Path(db_path).resolve()))
+    from backend.db_state import set_active_db
+
+    set_active_db(resolved)
 
     return {
         "status": "ok",
-        "active_db_path": str(Path(db_path).resolve()),
+        "active_db_path": resolved,
     }
 
 # -------------------------------------------------

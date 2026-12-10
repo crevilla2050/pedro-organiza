@@ -17,6 +17,7 @@ Schema version lives in:
 """
 
 from datetime import datetime, timezone
+from backend.db_schema import SCHEMA_VERSION, validate_schema
 from backend.db_schema_helpers import (
     ensure_container_column,
     ensure_metadata_columns,
@@ -368,7 +369,7 @@ MIGRATIONS = [
     (4, 5, migrate_4_to_5),
     (5, 6, migrate_5_to_6),
 ]
-TARGET_SCHEMA_VERSION = 6
+TARGET_SCHEMA_VERSION = SCHEMA_VERSION
 
 
 # ============================================================
@@ -376,47 +377,16 @@ TARGET_SCHEMA_VERSION = 6
 # ============================================================
 
 def run_migrations(conn, verbose=True):
-    
-    c = conn.cursor()
+    """
+    Validate the current authoritative schema.
 
-    ensure_environment_table(conn)
-
-    # --------------------------------------------------
-    # BOOTSTRAP: ensure migration_history exists
-    # --------------------------------------------------
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS migration_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            from_version INTEGER NOT NULL,
-            to_version INTEGER NOT NULL,
-            applied_at TEXT NOT NULL
-        )
-    """)
-
-    conn.commit()
-
-    current = get_schema_version(conn)
-    
+    Legacy migrations are disabled during pre-1.0.0 development.
+    This entry point never modifies the database.
+    """
+    version = validate_schema(conn)
 
     if verbose:
-        print(f"[Pedro] Current schema: {current}")
+        print(f"[Pedro] Current schema: {version}")
+        print("[Pedro] Schema validated; no migration required")
 
-    for from_v, to_v, fn in MIGRATIONS:
-        if current == from_v:
-            if verbose:
-                print(f"[Pedro] Migrating schema {from_v} → {to_v}")
-
-            fn(conn)
-
-            # Record migration
-            conn.execute("""
-                INSERT INTO migration_history (from_version, to_version, applied_at)
-                VALUES (?, ?, ?)
-            """, (from_v, to_v, utcnow()))
-
-            set_schema_version(conn, to_v)
-            conn.commit()
-
-            current = to_v
-
-    return current
+    return version

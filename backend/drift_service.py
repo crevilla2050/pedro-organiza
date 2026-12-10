@@ -64,7 +64,7 @@ def mark_library_drift(conn, library_id: int, cutoff: str) -> int:
         (now, library_id, cutoff),
     )
 
-    conn.commit()
+    # Transaction ownership belongs to the caller.
     return len(drifted)
 
 

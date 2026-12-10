@@ -43,6 +43,14 @@ import mimetypes
 from tools.enrichment.new_pedro_tagger import pedro_enrich_file
 from backend.alias_engine import clusters_as_records
 
+from backend.db_schema import validate_database_id
+from backend.playlists.resolver import (
+    open_catalog_readonly,
+    get_database_identity,
+    resolve_database_path,
+    available_file,
+)
+
 from backend.tag_service import (
     create_tag,
     tags_for_selection,
@@ -97,7 +105,7 @@ load_dotenv()
 
 # ---------- PATCH: central active DB resolver ----------
 
-from backend.active_db import get_active_db
+from backend.db_state import get_active_db
 from backend.paths import (
     LAST_RUN_PLAN_PATH,
     LAST_DRY_RUN_REPORT_PATH,
@@ -154,6 +162,23 @@ def get_db():
     finally:
         conn.close()
 
+def get_playback_db():
+    try:
+        conn = open_catalog_readonly(get_active_db_path())
+    except (OSError, RuntimeError, ValueError, sqlite3.Error):
+        raise HTTPException(
+            status_code=503,
+            detail="DATABASE_UNAVAILABLE",
+        )
+
+    conn.row_factory = sqlite3.Row
+
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
 def deep_merge(original, patch):
     for k, v in patch.items():
         if isinstance(v, dict) and isinstance(original.get(k), dict):
@@ -167,6 +192,7 @@ def deep_merge(original, patch):
 
 class FileSummary(BaseModel):
     id: int
+    database_id: str
     original_path: str
     artist: Optional[str]
     album_artist: Optional[str]
@@ -391,26 +417,66 @@ import mimetypes
 @app.get("/audio/{file_id}")
 def stream_audio(
     file_id: int,
+    database_id: str | None = Query(default=None),
     range: str | None = Header(default=None),
-    conn: sqlite3.Connection = Depends(get_db),
+    conn: sqlite3.Connection = Depends(get_playback_db),
 ):
     """
-    HTTP range-capable audio streaming endpoint.
-    Required for HTML5 <audio> playback and seeking.
+    Catalog-bound HTTP range-capable audio streaming.
     """
+    try:
+        validate_database_id(database_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail="INVALID_DATABASE_ID",
+        )
 
-    row = conn.execute(
-        "SELECT original_path FROM files WHERE id = ?",
-        (file_id,)
-    ).fetchone()
+    try:
+        active_database_id = get_database_identity(conn)
+    except (RuntimeError, sqlite3.Error):
+        raise HTTPException(
+            status_code=500,
+            detail="DATABASE_LOOKUP_FAILED",
+        )
 
-    if not row:
-        raise HTTPException(status_code=404, detail="FILE_NOT_FOUND")
+    if database_id != active_database_id:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": 909,
+                "error": "OUT_OF_SCOPE",
+                "reason": "DATABASE_IDENTITY_MISMATCH",
+                "message": (
+                    "The requested track belongs "
+                    "to a different catalog."
+                ),
+            },
+        )
 
-    path = row["original_path"]
+    try:
+        database_path = resolve_database_path(file_id, conn)
+    except sqlite3.Error:
+        raise HTTPException(
+            status_code=500,
+            detail="DATABASE_LOOKUP_FAILED",
+        )
 
-    if not path or not os.path.exists(path):
-        raise HTTPException(status_code=404, detail="FILE_MISSING_ON_DISK")
+    if database_path is None:
+        raise HTTPException(
+            status_code=404,
+            detail="FILE_NOT_FOUND",
+        )
+
+    resolved_path = available_file(database_path)
+
+    if resolved_path is None:
+        raise HTTPException(
+            status_code=404,
+            detail="FILE_MISSING_ON_DISK",
+        )
+
+    path = str(resolved_path)
 
     file_size = os.path.getsize(path)
     content_type, _ = mimetypes.guess_type(path)
@@ -470,7 +536,7 @@ def list_files(
     genre: Optional[str] = Query(None),
     mark_delete: Optional[bool] = Query(None),
     limit: int = Query(500, ge=1, le=2000),
-    conn: sqlite3.Connection = Depends(get_db),
+    conn: sqlite3.Connection = Depends(get_playback_db),
 ):
 
     """
@@ -546,7 +612,12 @@ def list_files(
 
     rows = conn.execute(sql, params).fetchall()
 
-    return [FileSummary(**dict(r)) for r in rows]
+    database_id = get_database_identity(conn)
+
+    return [
+        FileSummary(**dict(r), database_id=database_id)
+        for r in rows
+    ]
 
 # ===================== STARTUP: RUN SCAN =====================
 
@@ -582,8 +653,16 @@ def startup_run_scan(payload: StartupRunScanPayload):
             "db_path": db_path,
         }
 
-    # Activate this DB for the whole process
-    os.environ["MUSIC_DB"] = db_path
+    # Database activation must follow successful validation.
+    inspection = inspect_pedro_db(db_path)
+
+    if not inspection.get("is_compatible"):
+        return {
+            "status": "error",
+            "error": "INCOMPATIBLE_SCHEMA",
+            "details": inspection.get("error"),
+            "inspection": inspection,
+        }
 
 
     # ---------- Resolve core fields ----------
@@ -620,6 +699,21 @@ def startup_run_scan(payload: StartupRunScanPayload):
             "mode": wizard_mode,
         }
     
+    # Temporary fail-closed protection until scanner integration.
+    if dry_run:
+        return {
+            "status": "error",
+            "error": "DRY_RUN_NOT_AVAILABLE",
+            "details": "The scanner does not yet support read-only dry-run.",
+        }
+
+    if not dry_run:
+        return {
+            "status": "error",
+            "error": "SCANNER_INTEGRATION_PENDING",
+            "details": "Authoritative scanner integration is pending.",
+        }
+
     if os.path.exists(SCAN_LOCK_PATH):
         return {
             "status": "error",
@@ -752,7 +846,7 @@ def search_files(
     starts_with: Optional[str] = Query(None),
     genres: Optional[str] = Query(None),
     limit: int = Query(200),
-    conn: sqlite3.Connection = Depends(get_db),
+    conn: sqlite3.Connection = Depends(get_playback_db),
 ):
     cur = conn.cursor()
 
@@ -813,7 +907,12 @@ def search_files(
     rows = cur.execute(sql, params).fetchall()
     # conn.close()
 
-    return [dict(r) for r in rows]
+    database_id = get_database_identity(conn)
+
+    return [
+        {**dict(r), "database_id": database_id}
+        for r in rows
+    ]
 
 
 # ===================== TAGS & GENRES =====================
@@ -1121,27 +1220,13 @@ def startup_inspect_db(payload: StartupInspectPayload):
     inspection = inspect_pedro_db(db_path)
     dry_run = dry_run_migration(db_path)
 
-    # --------- Read pedro_environment (your patch preserved) ---------
+    environment = inspection.get("environment")
 
-    environment = None
-    try:
-        conn = sqlite3.connect(db_path)
-        conn.row_factory = sqlite3.Row
-        row = conn.execute("""
-            SELECT source_root, library_root
-            FROM pedro_environment
-            WHERE id = 1
-        """).fetchone()
-        #conn.close()
-
-        if row:
-            environment = {
-                "source_root": row["source_root"],
-                "library_root": row["library_root"],
-            }
-
-    except Exception:
-        environment = None
+    if environment is not None:
+        environment = {
+            "source_root": environment.get("source_root"),
+            "library_root": environment.get("library_root"),
+        }
 
     return {
         "status": "ok",

@@ -35,6 +35,7 @@ def fetch_export_candidates(conn: sqlite3.Connection) -> List[sqlite3.Row]:
     Fetch all files eligible for export.
 
     For 0.8.5 we keep it simple:
+    - Active physical identity
     - Not marked for deletion
     - Not quarantined
     """
@@ -51,7 +52,8 @@ def fetch_export_candidates(conn: sqlite3.Connection) -> List[sqlite3.Row]:
             size_bytes,
             sha256
         FROM files
-        WHERE mark_delete = 0
+        WHERE bool_exists = 1
+          AND mark_delete = 0
           AND (quarantined_path IS NULL OR quarantined_path = '')
     """).fetchall()
 
@@ -153,6 +155,16 @@ def build_export_execution_plan(db_path, preset_path, authorized_roots):
         raise RuntimeError("EXPORT_ROOT_NOT_AUTHORIZED")
     if preview["conflicts"]:
         raise RuntimeError("EXPORT_DESTINATION_COLLISION")
+    conn = connect_db(db_path)
+    try:
+        active_paths = {
+            row[0] for row in conn.execute(
+                "SELECT original_path FROM files WHERE bool_exists=1"
+            )
+        }
+    finally:
+        conn.close()
+
     actions = []
     for entry in preview["items"]:
         source = Path(entry["source"])
@@ -163,6 +175,8 @@ def build_export_execution_plan(db_path, preset_path, authorized_roots):
             raise RuntimeError("INVALID_EXPORT_DESTINATION")
         if destination.exists() or destination.is_symlink():
             raise RuntimeError("DESTINATION_COLLISION")
+        if str(destination) in active_paths:
+            raise RuntimeError("DESTINATION_IDENTITY_COLLISION")
         st = source.stat()
         digest = hashlib.sha256()
         with source.open("rb") as stream:

@@ -114,7 +114,7 @@ def validate_execution_schema(conn):
     and reconciliation are implemented and verified.
     """
     required = {
-        "files": {"id", "original_path", "lifecycle_state", "last_update"},
+        "files": {"id", "original_path", "lifecycle_state", "last_update", "bool_exists"},
         "actions": {"id", "file_id", "action", "src_path", "dst_path", "status", "error", "applied_at"},
         "execution_journal": {"id", "plan_hash", "action_id", "operation", "state", "source", "destination", "source_precondition", "updated_at", "details"},
     }
@@ -124,6 +124,31 @@ def validate_execution_schema(conn):
             raise RuntimeError(f"INCOMPATIBLE_EXECUTION_SCHEMA:{table}")
     if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
         raise RuntimeError("FOREIGN_KEYS_DISABLED")
+
+
+def validate_active_identity(conn, item):
+    """Require the approved active record and protect destination ownership."""
+    row = conn.execute(
+        "SELECT original_path FROM files WHERE id=? AND bool_exists=1",
+        (item["file_id"],),
+    ).fetchone()
+
+    if row is None:
+        raise RuntimeError("INACTIVE_FILE_IDENTITY")
+
+    if row[0] != item["src_path"]:
+        raise RuntimeError("FILE_PRECONDITION_CHANGED")
+
+    destination = item.get("dst_path")
+
+    if destination and item.get("delete_mode") != "permanent":
+        owner = conn.execute(
+            "SELECT id FROM files WHERE original_path=? AND bool_exists=1",
+            (destination,),
+        ).fetchone()
+
+        if owner is not None:
+            raise RuntimeError("DESTINATION_IDENTITY_COLLISION")
 
 
 def open_authorized_parent(path, authorized_roots):
@@ -216,14 +241,10 @@ def _create_authorized_parent(path, authorized_roots, conn, journal_id):
 
 
 def create_execution_journal(conn):
-    """Explicitly install journal infrastructure into a caller-approved DB."""
-    conn.execute("""CREATE TABLE execution_journal (
-        id INTEGER PRIMARY KEY, plan_hash TEXT NOT NULL, action_id INTEGER NOT NULL,
-        operation TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN
-        ('intent', 'success', 'failure', 'unresolved')),
-        source TEXT NOT NULL, destination TEXT, source_precondition TEXT NOT NULL,
-        updated_at TEXT NOT NULL, details TEXT
-    )""")
+    """Explicitly install the authoritative journal schema."""
+    from backend.db_schema import EXECUTION_JOURNAL_SQL
+
+    conn.execute(EXECUTION_JOURNAL_SQL)
     conn.commit()
 
 
@@ -334,8 +355,9 @@ def locked_authorized_plan(db_path, authorized_roots, approval_hash, limit=None,
             for item in result["plan"]["actions"]:
                 if item["action"] not in ("move", "copy", "archive", "quarantine", "delete"):
                     raise RuntimeError("UNSUPPORTED_ACTION")
+                validate_active_identity(conn, item)
                 row = conn.execute(
-                    "SELECT original_path, lifecycle_state FROM files WHERE id=?",
+                    "SELECT original_path, lifecycle_state FROM files WHERE id=? AND bool_exists=1",
                     (item["file_id"],),
                 ).fetchone()
                 excluded = (None, "locked", "error") if export_preset is not None else (None, "applied", "locked", "error")
@@ -466,6 +488,105 @@ def _same_filesystem(source_stat, dest_dir):
     return source_stat.st_dev == os.fstat(dest_dir).st_dev
 
 
+def _validate_final_preconditions(conn, item, journal_id, approval_hash):
+    """Revalidate approved database state under the write reservation."""
+    if not conn.in_transaction:
+        raise RuntimeError("EXECUTION_TRANSACTION_REQUIRED")
+
+    validate_active_identity(conn, item)
+
+    is_export = bool(item.get("export_action"))
+    expected_status = "export_pending" if is_export else "pending"
+
+    row = conn.execute(
+        "SELECT file_id, action, src_path, dst_path, status "
+        "FROM actions WHERE id=?",
+        (item["id"],),
+    ).fetchone()
+
+    if row != (
+        item["file_id"],
+        item["action"],
+        item["src_path"],
+        item.get("stored_dst_path", item["dst_path"]),
+        expected_status,
+    ):
+        raise RuntimeError("ACTION_PRECONDITION_CHANGED")
+
+    file_row = conn.execute(
+        "SELECT original_path, lifecycle_state "
+        "FROM files WHERE id=? AND bool_exists=1",
+        (item["file_id"],),
+    ).fetchone()
+
+    excluded = (
+        (None, "locked", "error")
+        if is_export
+        else (None, "applied", "locked", "error")
+    )
+
+    if (
+        item["action"] == "delete"
+        and file_row
+        and file_row[1] == "applied"
+    ):
+        marked = conn.execute(
+            "SELECT mark_delete FROM files WHERE id=?",
+            (item["file_id"],),
+        ).fetchone()
+
+        if marked and marked[0] == 1:
+            excluded = (None, "locked", "error")
+
+    if (
+        not file_row
+        or file_row[0] != item["src_path"]
+        or file_row[1] in excluded
+    ):
+        raise RuntimeError("FILE_PRECONDITION_CHANGED")
+
+    if item["action"] == "delete":
+        mode = conn.execute(
+            "SELECT delete_mode FROM files "
+            "WHERE id=? AND bool_exists=1",
+            (item["file_id"],),
+        ).fetchone()
+
+        if not mode or (mode[0] or "quarantine") != item["delete_mode"]:
+            raise RuntimeError("DELETE_MODE_CHANGED")
+
+    unresolved = unresolved_execution_records(conn)
+
+    if len(unresolved) != 1 or unresolved[0][0] != journal_id:
+        raise RuntimeError("UNRESOLVED_EXECUTION_RECORDS")
+
+    journal = conn.execute(
+        "SELECT plan_hash, action_id, operation, state, "
+        "source, destination, source_precondition "
+        "FROM execution_journal WHERE id=?",
+        (journal_id,),
+    ).fetchone()
+
+    expected_operation = (
+        "quarantine"
+        if item.get("delete_mode") == "quarantine"
+        else item["action"]
+    )
+
+    expected_journal = (
+        approval_hash,
+        item["id"],
+        expected_operation,
+        "intent",
+        item["src_path"],
+        item.get("dst_path"),
+        json.dumps(item["source_precondition"], sort_keys=True),
+    )
+
+    if journal != expected_journal:
+        raise RuntimeError("JOURNAL_PRECONDITION_CHANGED")
+
+
 def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal_id=None, temp_name=None):
     """Execute an already-authorized action while the caller holds the lock."""
     if sys.platform != "linux":
@@ -493,13 +614,17 @@ def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal
                     with sqlite3.connect(Path(db_path).as_uri() + "?mode=rw", uri=True) as conn:
                         conn.execute("PRAGMA foreign_keys=ON")
                         validate_execution_schema(conn)
+                        validate_active_identity(conn, item)
                         unresolved = unresolved_execution_records(conn)
                         if unresolved and not (journal_id is not None and len(unresolved) == 1 and unresolved[0][0] == journal_id):
                             raise RuntimeError("UNRESOLVED_EXECUTION_RECORDS")
                         details = json.dumps({"temporary_path": str(Path(item["dst_path"]).parent / temp_name)}) if temp_name else None
                         if journal_id is None:
                             journal_id = record_execution_intent(conn, approval_hash, item, details) if details else record_execution_intent(conn, approval_hash, item)
+                        conn.execute("PRAGMA synchronous=FULL")
                         try:
+                            conn.execute("BEGIN IMMEDIATE")
+                            _validate_final_preconditions(conn, item, journal_id, approval_hash)
                             _verify_parent_path(item["src_path"], authorized_roots, source_dir)
                             _verify_parent_path(item["dst_path"], authorized_roots, dest_dir)
                             current = os.stat(source_name, dir_fd=source_dir, follow_symlinks=False)
@@ -510,6 +635,7 @@ def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal
                             else:
                                 _rename_noreplace(source_dir, source_name, dest_dir, dest_name)
                         except Exception as error:
+                            conn.rollback()
                             # A success reported as an exception, a replacement,
                             # or relocated parent must never be called failure.
                             try:
@@ -543,9 +669,9 @@ def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal
                             expected_status = "export_pending" if item.get("export_action") else "pending"
                             a = conn.execute("UPDATE actions SET status='applied', applied_at=?, dst_path=? WHERE id=? AND status=? AND src_path=? AND dst_path IS ?", (now, item["dst_path"], item["id"], expected_status, item["src_path"], item.get("stored_dst_path", item["dst_path"])))
                             if item["action"] == "copy":
-                                file_ok = conn.execute("SELECT 1 FROM files WHERE id=? AND original_path=?", (item["file_id"], item["src_path"])).fetchone() is not None
+                                file_ok = conn.execute("SELECT 1 FROM files WHERE id=? AND original_path=? AND bool_exists=1", (item["file_id"], item["src_path"])).fetchone() is not None
                             else:
-                                f = conn.execute("UPDATE files SET original_path=?, lifecycle_state='applied', last_update=? WHERE id=? AND original_path=?", (item["dst_path"], now, item["file_id"], item["src_path"]))
+                                f = conn.execute("UPDATE files SET original_path=?, bool_exists=1, lifecycle_state='applied', last_update=? WHERE id=? AND original_path=? AND bool_exists=1", (item["dst_path"], now, item["file_id"], item["src_path"]))
                                 file_ok = f.rowcount == 1
                             j = conn.execute("UPDATE execution_journal SET state='success', updated_at=? WHERE id=? AND state='intent'", (now, journal_id))
                             if a.rowcount != 1 or not file_ok or j.rowcount != 1:
@@ -567,40 +693,118 @@ def execute_single_move(db_path, authorized_roots, approval_hash):
         return _execute_locked_move(db_path, authorized_roots, approval_hash, actions[0])
 
 
-def _execute_locked_delete(db_path, authorized_roots, item, journal_id):
+def _execute_locked_delete(db_path, authorized_roots, item, journal_id, approval_hash):
     """Permanently remove one separately authorized file; intent already committed."""
-    parent, name = open_authorized_parent(item["src_path"], authorized_roots)
+    parent, name = open_authorized_parent(
+        item["src_path"], authorized_roots
+    )
     try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
+        fd = os.open(
+            name,
+            os.O_RDONLY | os.O_NOFOLLOW,
+            dir_fd=parent,
+        )
         try:
             expected = item["source_precondition"]
-            current = os.fstat(fd)
-            identity = (expected["device"], expected["inode"], expected["size"], expected["mtime_ns"])
-            if not stat.S_ISREG(current.st_mode) or (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != identity or _digest_fd(fd) != expected["sha256"]:
-                raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
-            _verify_parent_path(item["src_path"], authorized_roots, parent)
-            current = os.stat(name, dir_fd=parent, follow_symlinks=False)
-            if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != identity:
-                raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
-            os.unlink(name, dir_fd=parent)
-            os.fsync(parent)
-            _verify_parent_path(item["src_path"], authorized_roots, parent)
-            try:
-                os.stat(name, dir_fd=parent, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
-                raise RuntimeError("SOURCE_STILL_EXISTS")
-            with sqlite3.connect(Path(db_path).as_uri() + "?mode=rw", uri=True) as conn:
+            identity = (
+                expected["device"],
+                expected["inode"],
+                expected["size"],
+                expected["mtime_ns"],
+            )
+
+            with sqlite3.connect(
+                Path(db_path).as_uri() + "?mode=rw",
+                uri=True,
+            ) as conn:
                 conn.execute("PRAGMA foreign_keys=ON")
                 conn.execute("PRAGMA synchronous=FULL")
+
+                validate_execution_schema(conn)
+
+                conn.execute("BEGIN IMMEDIATE")
+
+                _validate_final_preconditions(conn, item, journal_id, approval_hash)
+
+                current = os.fstat(fd)
+
+                if (
+                    not stat.S_ISREG(current.st_mode)
+                    or (
+                        current.st_dev,
+                        current.st_ino,
+                        current.st_size,
+                        current.st_mtime_ns,
+                    ) != identity
+                    or _digest_fd(fd) != expected["sha256"]
+                ):
+                    raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
+
+                _verify_parent_path(
+                    item["src_path"], authorized_roots, parent
+                )
+
+                current = os.stat(
+                    name,
+                    dir_fd=parent,
+                    follow_symlinks=False,
+                )
+
+                if (
+                    current.st_dev,
+                    current.st_ino,
+                    current.st_size,
+                    current.st_mtime_ns,
+                ) != identity:
+                    raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
+
+                os.unlink(name, dir_fd=parent)
+                os.fsync(parent)
+
+                _verify_parent_path(
+                    item["src_path"], authorized_roots, parent
+                )
+
+                try:
+                    os.stat(
+                        name,
+                        dir_fd=parent,
+                        follow_symlinks=False,
+                    )
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise RuntimeError("SOURCE_STILL_EXISTS")
+
                 now = utcnow()
-                with conn:
-                    action = conn.execute("UPDATE actions SET status='applied', applied_at=? WHERE id=? AND status='pending' AND action='delete'", (now, item["id"]))
-                    file = conn.execute("UPDATE files SET lifecycle_state='applied', last_update=? WHERE id=? AND original_path=? AND delete_mode='permanent'", (now, item["file_id"], item["src_path"]))
-                    journal = conn.execute("UPDATE execution_journal SET state='success', updated_at=? WHERE id=? AND state='intent'", (now, journal_id))
-                    if action.rowcount != 1 or file.rowcount != 1 or journal.rowcount != 1:
-                        raise RuntimeError("RECONCILIATION_FAILED")
+
+                action = conn.execute(
+                    "UPDATE actions SET status='applied', applied_at=? "
+                    "WHERE id=? AND status='pending' AND action='delete'",
+                    (now, item["id"]),
+                )
+
+                file = conn.execute(
+                    "UPDATE files SET bool_exists=0, "
+                    "lifecycle_state='applied', last_update=? "
+                    "WHERE id=? AND original_path=? "
+                    "AND bool_exists=1 AND delete_mode='permanent'",
+                    (now, item["file_id"], item["src_path"]),
+                )
+
+                journal = conn.execute(
+                    "UPDATE execution_journal "
+                    "SET state='success', updated_at=? "
+                    "WHERE id=? AND state='intent'",
+                    (now, journal_id),
+                )
+
+                if (
+                    action.rowcount != 1
+                    or file.rowcount != 1
+                    or journal.rowcount != 1
+                ):
+                    raise RuntimeError("RECONCILIATION_FAILED")
         finally:
             os.close(fd)
     finally:
@@ -624,11 +828,12 @@ def execute_move_batch(db_path, authorized_roots, approval_hash, archive_root=No
                 with sqlite3.connect(Path(db_path).as_uri() + "?mode=rw", uri=True) as conn:
                     conn.execute("PRAGMA foreign_keys=ON")
                     validate_execution_schema(conn)
+                    validate_active_identity(conn, item)
                     if export_preset is None:
                         row = conn.execute("SELECT file_id, action, src_path, dst_path, status FROM actions WHERE id=?", (item["id"],)).fetchone()
                         if row != (item["file_id"], item["action"], item["src_path"], item.get("stored_dst_path", item["dst_path"]), "pending"):
                             raise RuntimeError("ACTION_PRECONDITION_CHANGED")
-                    file_row = conn.execute("SELECT original_path, lifecycle_state FROM files WHERE id=?", (item["file_id"],)).fetchone()
+                    file_row = conn.execute("SELECT original_path, lifecycle_state FROM files WHERE id=? AND bool_exists=1", (item["file_id"],)).fetchone()
                     excluded = (None, "locked", "error") if export_preset is not None else (None, "applied", "locked", "error")
                     if item["action"] == "delete" and file_row and file_row[1] == "applied":
                         marked = conn.execute("SELECT mark_delete FROM files WHERE id=?", (item["file_id"],)).fetchone()
@@ -678,7 +883,7 @@ def execute_move_batch(db_path, authorized_roots, approval_hash, archive_root=No
                         fd, _ = _create_authorized_parent(item["dst_path"], authorized_roots, conn, journal_id)
                         os.close(fd)
                 if item.get("delete_mode") == "permanent":
-                    _execute_locked_delete(db_path, authorized_roots, item, journal_id)
+                    _execute_locked_delete(db_path, authorized_roots, item, journal_id, approval_hash)
                 else:
                     _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal_id, temp_name)
                 summary["successful"].append(report_id)

@@ -3,7 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from backend.active_db import get_active_db
+from backend.db_state import get_active_db
 
 
 def build_execution_plan(db_path, authorized_roots, limit=None, archive_root=None, quarantine_root=None):
@@ -37,8 +37,32 @@ def build_execution_plan(db_path, authorized_roots, limit=None, archive_root=Non
             raise RuntimeError("INCOMPATIBLE_ACTION_SCHEMA")
         query = "SELECT id, file_id, action, src_path, dst_path FROM actions WHERE status='pending' ORDER BY id"
         rows = conn.execute(query + (" LIMIT ?" if limit else ""), (limit,) if limit else ()).fetchall()
+        file_columns = {
+            r[1] for r in conn.execute("PRAGMA table_info(files)")
+        }
+        if not {"id", "original_path", "bool_exists"} <= file_columns:
+            raise RuntimeError("INCOMPATIBLE_FILE_IDENTITY_SCHEMA")
+
+        active_paths = {
+            r[0] for r in conn.execute(
+                "SELECT original_path FROM files WHERE bool_exists=1"
+            )
+        }
+
         delete_modes = {}
         for row in rows:
+            identity = conn.execute(
+                "SELECT original_path FROM files "
+                "WHERE id=? AND bool_exists=1",
+                (row["file_id"],),
+            ).fetchone()
+
+            if identity is None:
+                raise RuntimeError("INACTIVE_FILE_IDENTITY")
+
+            if identity[0] != row["src_path"]:
+                raise RuntimeError("FILE_PRECONDITION_CHANGED")
+
             if row["action"] == "delete":
                 columns = {r[1] for r in conn.execute("PRAGMA table_info(files)")}
                 if "delete_mode" not in columns:
@@ -77,6 +101,8 @@ def build_execution_plan(db_path, authorized_roots, limit=None, archive_root=Non
                 raise RuntimeError("DESTINATION_OUTSIDE_OPERATION_ROOT")
             if dst == source or dst.exists() or dst.is_symlink() or str(dst) in destinations:
                 raise RuntimeError("DESTINATION_COLLISION")
+            if str(dst) in active_paths:
+                raise RuntimeError("DESTINATION_IDENTITY_COLLISION")
             destinations.add(str(dst))
         st = source.stat()
         digest = hashlib.sha256()
@@ -118,6 +144,7 @@ def preview_apply(limit: int | None = None) -> dict:
             FROM actions a
             JOIN files f ON f.id = a.file_id
             WHERE a.status = 'pending'
+              AND f.bool_exists = 1
               AND f.lifecycle_state NOT IN ('applied','locked','error')
             GROUP BY a.action, delete_mode
         """

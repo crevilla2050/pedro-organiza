@@ -270,6 +270,15 @@ export default function StartupPage({ onComplete }) {
                 dispatch({
                   type: "UPDATE_PLAN",
                   payload: {
+                    database: {
+                      db_path: null,
+                      mode: "new",
+                      last_inspection: null,
+                    },
+                    review: {
+                      confirmed: false,
+                      confirmed_at: null,
+                    },
                     paths: {
                       source: "",
                       target: "",
@@ -331,13 +340,35 @@ export default function StartupPage({ onComplete }) {
                 });
               }}
 
-              onInvalidDb={() =>
+              onInvalidDb={() => {
+                dispatch({
+                  type: "UPDATE_PLAN",
+                  payload: {
+                    database: {
+                      db_path: null,
+                      mode: "new",
+                      last_inspection: null,
+                    },
+                    paths: {
+                      source: "",
+                      target: "",
+                      source_inspection: null,
+                      target_inspection: null,
+                      locked_by_database: false,
+                    },
+                    review: {
+                      confirmed: false,
+                      confirmed_at: null,
+                    },
+                  },
+                });
+
                 dispatch({
                   type: "SET_MODE_AND_STEP",
                   mode: "import-invalid",
                   step: STEP_PATHS,
-                })
-              }
+                });
+              }}
 
               onBack={() =>
                 dispatch({ type: "SET_STEP", step: STEP_WELCOME })
@@ -349,6 +380,18 @@ export default function StartupPage({ onComplete }) {
           {state.step === STEP_PATHS && (
             <PathsStep
               executionPlan={executionPlan}
+              onDatabaseUpdate={(database) =>
+                dispatch({
+                  type: "UPDATE_PLAN",
+                  payload: {
+                    database,
+                    review: {
+                      confirmed: false,
+                      confirmed_at: null,
+                    },
+                  },
+                })
+              }
               onUpdate={(payload) =>
                 dispatch({
                   type: "UPDATE_PLAN",

@@ -6,9 +6,17 @@ No runtime logic allowed here.
 """
 
 def ensure_column(c, table, column, ddl):
-    cols = [r["name"] for r in c.execute(f"PRAGMA table_info({table})")]
+    """Require an existing column without altering the schema."""
+    cols = {
+        row[1]
+        for row in c.execute(f"PRAGMA table_info({table})")
+    }
+
     if column not in cols:
-        c.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+        raise RuntimeError(
+            f"Required schema column missing: {table}.{column}"
+        )
+
 
 
 # --------------------------------------------------
@@ -58,32 +66,21 @@ def ensure_genres_columns(c):
 # --------------------------------------------------
 
 def ensure_export_tables(c):
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS export_runs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            preset_name TEXT NOT NULL,
-            preset_hash TEXT NOT NULL,
-            target_root TEXT NOT NULL,
-            file_count INTEGER NOT NULL,
-            total_bytes INTEGER NOT NULL,
-            deterministic_hash TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            dry_run INTEGER DEFAULT 0
+    """Require the authoritative export tables."""
+    tables = {
+        row[0]
+        for row in c.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
         )
-    """)
+    }
 
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS export_files (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            export_run_id INTEGER NOT NULL,
-            file_id INTEGER NOT NULL,
-            src_path TEXT NOT NULL,
-            dst_path TEXT NOT NULL,
-            sha256 TEXT NOT NULL,
-            size_bytes INTEGER NOT NULL,
-            status TEXT DEFAULT 'planned'
+    missing = {"export_runs", "export_files"} - tables
+
+    if missing:
+        raise RuntimeError(
+            f"Required export tables missing: {sorted(missing)}"
         )
-    """)
+
 
 def ensure_container_column(c):
     # Only ensure column if files table exists

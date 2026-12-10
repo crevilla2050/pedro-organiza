@@ -53,7 +53,15 @@ def cmd_startup_activate(args):
     if not args.db:
         die("NO_DB_PROVIDED")
 
-    result = activate_pedro_db(args.db)
+    try:
+        result = activate_pedro_db(args.db)
+    except Exception as exc:
+        print_json({
+            "status": "error",
+            "error": "DATABASE_ACTIVATION_FAILED",
+            "details": str(exc),
+        })
+        sys.exit(1)
     print_json(result)
 
 
@@ -112,7 +120,7 @@ def main():
     inspect_target_parser.set_defaults(func=cmd_startup_inspect_target)
 
     # --- dry-run ---
-    p_dry = startup_sub.add_parser("dry-run", help="Dry-run database migration")
+    p_dry = startup_sub.add_parser("dry-run", help="Check database schema compatibility")
     p_dry.add_argument("--db", required=True, help="Path to database file")
     p_dry.set_defaults(func=cmd_startup_dry_run)
 

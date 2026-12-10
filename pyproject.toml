@@ -20,7 +20,7 @@ dependencies = [
 pedro = "cli.main:main"
 
 [tool.setuptools]
-packages = ["cli", "backend"]
+packages = ["cli", "backend", "backend.playlists"]
 
 [tool.ruff]
 line-length = 88

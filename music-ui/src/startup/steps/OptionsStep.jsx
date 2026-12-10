@@ -150,9 +150,9 @@ export default function OptionsStep({
             <label className="option-row">
               <input
                 type="checkbox"
-                checked={options.dryRun}
+                checked={options.dry_run}
                 onChange={(e) =>
-                  update({ dryRun: e.target.checked })
+                  update({ dry_run: e.target.checked })
                 }
               />
               Dry-run only (no disk writes)

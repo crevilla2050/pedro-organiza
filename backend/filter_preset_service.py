@@ -29,17 +29,21 @@ def i18n_error(key: str, params: dict | None = None):
 
 # ===================== SCHEMA =====================
 
-def ensure_filter_preset_tables(c: sqlite3.Cursor):
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS filter_presets (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL UNIQUE,
-            description TEXT,
-            filters_json TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
+def ensure_filter_preset_tables(c):
+    """Require authoritative tables without modifying the schema."""
+    tables = {
+        row[0]
+        for row in c.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
         )
-    """)
+    }
+
+    missing = set(('filter_presets',)) - tables
+
+    if missing:
+        raise RuntimeError(
+            f"Required schema tables missing: {sorted(missing)}"
+        )
 
 # ===================== CRUD =====================
 

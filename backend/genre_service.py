@@ -63,14 +63,16 @@ def utcnow():
 
 
 def ensure_active_column(conn):
-    """
-    Ensure soft-delete support exists for genres.
-    """
-    c = conn.cursor()
-    cols = [r[1] for r in c.execute("PRAGMA table_info(genres)").fetchall()]
-    if "active" not in cols:
-        c.execute("ALTER TABLE genres ADD COLUMN active INTEGER DEFAULT 1")
-        conn.commit()
+    """Require genre soft-delete support without altering the schema."""
+    from backend.db_schema_helpers import ensure_column
+
+    ensure_column(
+        conn.cursor(),
+        "genres",
+        "active",
+        "active INTEGER DEFAULT 1",
+    )
+
 
 
 # ====================================================

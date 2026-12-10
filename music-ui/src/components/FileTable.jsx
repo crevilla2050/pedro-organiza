@@ -1,5 +1,5 @@
 import { useState, Fragment, useRef, useEffect } from "react";
-import { usePlayback } from "../context/PlaybackContext";
+import { usePlayback, sameTrack } from "../context/PlaybackContext";
 import { t } from "../i18n";
 
 import ApplyPendingBar from "./ApplyPendingBar";
@@ -42,7 +42,8 @@ export default function FileTable({
     pause,
     seekBy,
     playing,
-    currentTrackId,
+    currentTrack,
+    playbackError,
   } = usePlayback();
 
   /* ===================== SELECTION STATE ===================== */
@@ -292,6 +293,11 @@ export default function FileTable({
 
         {loading && <div className="table-hint">{t("SEARCHING")}</div>}
         {error && <div className="table-error">{error}</div>}
+        {playbackError && (
+          <div className="table-error" role="alert">
+            {playbackError}
+          </div>
+        )}
 
         {!loading && files.length > 0 && (
           <table>
@@ -301,7 +307,7 @@ export default function FileTable({
                 const isExpanded = row.id === singleSelectedId;
                 const edit = edits[row.id] || {};
                 const isPlaying =
-                  currentTrackId === row.id && playing;
+                  sameTrack(currentTrack, row) && playing;
 
                 return (
                   <Fragment key={row.id}>
@@ -362,7 +368,13 @@ export default function FileTable({
                             e.stopPropagation();
                             isPlaying
                               ? pause()
-                              : playTrack(row.id, { preview: true });
+                              : playTrack(
+                                  {
+                                    database_id: row.database_id,
+                                    id: row.id,
+                                  },
+                                  { preview: true }
+                                );
                           }}
                         >
                           {isPlaying ? "❚❚" : "▶"}

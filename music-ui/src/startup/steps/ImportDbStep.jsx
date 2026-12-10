@@ -53,7 +53,8 @@ export default function ImportDbStep({ onValidDb, onInvalidDb, onBack }) {
   const isValidPedroDb =
     inspection &&
     inspection.is_valid_sqlite &&
-    inspection.is_pedro_db;
+    inspection.is_pedro_db &&
+    inspection.is_compatible === true;
 
   return (
     <div className="startup-step-root">
@@ -134,6 +135,12 @@ export default function ImportDbStep({ onValidDb, onInvalidDb, onBack }) {
                 ))}
               </div>
             )}
+
+          {inspection.error && (
+            <div className="startup-error">
+              {inspection.error}
+            </div>
+          )}
 
           {/* ===== DECISION BUTTONS ===== */}
           <div className="startup-actions" style={{ marginTop: 16 }}>

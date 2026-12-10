@@ -1,6 +1,6 @@
 from backend.lock_service import acquire_lock, release_lock
 from backend.config_service import load_config, ensure_quarantine_exists
-from backend.active_db import get_active_db
+from backend.db_state import get_active_db
 from backend.execute_actions import execute_actions
 from pathlib import Path
 import sqlite3

@@ -22,12 +22,8 @@ from backend.cluster_service import build_duplicate_clusters
 from backend.db_views import ensure_alias_views
 
 def _ensure_alias_views(conn):
-    try:
-        ensure_alias_views(conn)
-    except Exception:
-        # Alias views depend on alias data.
-        # If not present yet, dupes should behave as empty.
-        pass
+    """Require valid alias views before duplicate analysis."""
+    ensure_alias_views(conn)
 
 # ====================================================
 # Core wrappers

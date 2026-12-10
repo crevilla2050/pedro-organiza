@@ -5,11 +5,14 @@ const API_BASE = import.meta.env.VITE_API_BASE || "http://127.0.0.1:8000";
 
 export default function PathsStep({
   executionPlan,
+  onDatabaseUpdate,
   onUpdate,
   onBack,
   onNext,
 }) {
-  const { paths } = executionPlan;
+  const { paths, database } = executionPlan;
+  const isNewDatabase = database.mode === "new";
+  const databasePath = database.db_path || "";
 
   const [loadingSource, setLoadingSource] = useState(false);
   const [loadingTarget, setLoadingTarget] = useState(false);
@@ -99,7 +102,10 @@ export default function PathsStep({
   const targetAcceptable =
     targetInspection && targetInspection.is_acceptable === true;
 
-  const canContinue = sourceAcceptable && targetAcceptable;
+  const canContinue =
+    sourceAcceptable &&
+    targetAcceptable &&
+    databasePath.trim().length > 0;
 
   /* =====================
      Render helpers
@@ -188,6 +194,25 @@ export default function PathsStep({
       <p className="startup-hint">
         {t("STARTUP_PATHS_HINT")}
       </p>
+
+      {/* ===== NEW DATABASE DESTINATION ===== */}
+      {isNewDatabase && (
+        <div className="startup-field">
+          <label>{t("REVIEW_DB_PATH")}</label>
+          <input
+            type="text"
+            value={databasePath}
+            onChange={(e) =>
+              onDatabaseUpdate({
+                db_path: e.target.value,
+                last_inspection: null,
+              })
+            }
+            placeholder="/path/to/music.sqlite"
+            style={{ width: "100%" }}
+          />
+        </div>
+      )}
 
       {/* ===== SOURCE PATH ===== */}
       <div className="startup-field">

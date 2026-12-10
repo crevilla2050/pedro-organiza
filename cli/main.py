@@ -9,6 +9,8 @@ import sys
 from backend.i18n.messages import msg
 from cli.genres import register_genres_commands, handle_genres
 from cli.export_cli import register_export_subparser
+from cli.play_cli import register_play_subparser
+from cli.validate_cli import register_validate_subparser
 
 from backend.db_state import set_active_db, get_active_db, clear_active_db
 from backend.startup_service import inspect_pedro_db
@@ -60,7 +62,7 @@ def main():
 
     subparsers.add_parser(
         "migrate",
-        help="Run deterministic database migrations"
+        help="Validate database schema compatibility"
     )
 
     subparsers.add_parser(
@@ -69,6 +71,8 @@ def main():
     )
 
     register_export_subparser(subparsers)
+    register_play_subparser(subparsers)
+    register_validate_subparser(subparsers)
 
     # ---------------- DB commands ----------------
     db_parser = subparsers.add_parser(
@@ -295,9 +299,16 @@ def main():
     # ---------------- DB commands ----------------
     if args.command == "db":
         if args.db_cmd == "set":
-            set_active_db(args.path)
-            print(f"{msg('DB_SET')}: {args.path}")
-            return
+            from backend.startup_service import activate_pedro_db
+
+            try:
+                result = activate_pedro_db(args.path)
+            except (RuntimeError, OSError, sqlite3.Error, ValueError) as exc:
+                print(json.dumps({"error": str(exc)}), file=sys.stderr)
+                return 2
+
+            print(f"{msg('DB_SET')}: {result['active_db_path']}")
+            return 0
 
         if args.db_cmd == "show-active":
             db = get_active_db()
@@ -314,6 +325,7 @@ def main():
 
     # ---------------- STATUS ----------------
     if args.command == "status":
+        from backend.db_schema import SCHEMA_VERSION
         db_path = get_active_db()
 
         result = {
@@ -323,6 +335,10 @@ def main():
             "files": None,
             "genres": None,
             "schema_version": None,
+            "code_schema_version": SCHEMA_VERSION,
+            "is_compatible": False,
+            "schema_outdated": False,
+            "schema_ahead": False,
         }
 
         if not db_path:
@@ -353,6 +369,23 @@ def main():
 
         result["is_pedro_db"] = info.get("is_pedro_db", False)
 
+        result["is_compatible"] = info.get("is_compatible", False)
+        schema = info.get("schema", {}).get("schema_version")
+        result["schema_version"] = schema
+
+        if type(schema) is int:
+            result["schema_outdated"] = schema < SCHEMA_VERSION
+            result["schema_ahead"] = schema > SCHEMA_VERSION
+
+        if not result["is_compatible"]:
+            result["error"] = info.get("error") or "INCOMPATIBLE_SCHEMA"
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(result["error"])
+            return 2
+
+
         if not result["is_pedro_db"]:
             if args.json:
                 print(json.dumps(result, indent=2))
@@ -360,7 +393,12 @@ def main():
                 print(msg("NOT_PEDRO_DB"))
             return
 
-        conn = sqlite3.connect(db_path)
+        from pathlib import Path
+
+        conn = sqlite3.connect(
+            Path(db_path).resolve().as_uri() + "?mode=ro",
+            uri=True,
+        )
         conn.row_factory = sqlite3.Row
         try:
             result["files"] = conn.execute(
@@ -370,33 +408,6 @@ def main():
             result["genres"] = conn.execute(
                 "SELECT COUNT(*) AS c FROM genres"
             ).fetchone()["c"]
-
-            schema = conn.execute(
-                "SELECT schema_version FROM pedro_environment WHERE id=1"
-            ).fetchone()["schema_version"]
-            result["schema_version"] = schema
-        
-            from backend.db_migrations import get_code_schema_version
-
-            code_schema = get_code_schema_version()
-            result["code_schema_version"] = code_schema
-
-            if result["schema_version"] < code_schema:
-                result["schema_outdated"] = True
-            else:
-                result["schema_outdated"] = False
-            
-            if result["schema_version"] < result["code_schema_version"]:
-                print("⚠ Schema is outdated — run: pedro migrate")
-            
-            if result["schema_version"] > result["code_schema_version"]:
-                result["schema_ahead"] = True
-            else:
-                result["schema_ahead"] = False
-            
-            if result.get("schema_ahead"):
-                print("⚠ Database schema is newer than this Pedro version")
-                print("   Consider upgrading Pedro.")
 
         finally:
             conn.close()
@@ -420,13 +431,13 @@ def main():
 
     if not db_path:
         print(msg("MUSIC_DB_NOT_SET"))
-        return
+        return 2 if args.command == "migrate" else None
 
     # If DB path exists but file doesn't:
     # Allow analyze to create it, block everything else
     if not os.path.exists(db_path) and args.command not in BOOTSTRAP_COMMANDS:
         print(msg("DB_FILE_NOT_FOUND"))
-        return
+        return 2 if args.command == "migrate" else None
 
     from backend.paths import BASE_CONFIG_DIR
     from pathlib import Path
@@ -581,28 +592,22 @@ def main():
     elif args.command == "migrate":
         from backend.db_migrations import run_migrations
 
-        # ---------------- Commands that require DB ----------------
-        db_path = get_active_db()
-
-        # Commands that REQUIRE an existing DB file
-        commands_requiring_existing_db = {"preview", "apply", "genres", "status", "doctor", "migrate"}
-
-        if not db_path:
-            print(msg("MUSIC_DB_NOT_SET"))
-            return
-
-        if args.command in commands_requiring_existing_db and not os.path.exists(db_path):
-            print(msg("DB_FILE_NOT_FOUND"))
-            return
-
-        conn = sqlite3.connect(db_path)
-        conn.row_factory = sqlite3.Row
         try:
-            final = run_migrations(conn, verbose=True)
-            print(f"Schema now at version {final}")
-        finally:
-            conn.close()
-        return
+            conn = sqlite3.connect(
+                Path(db_path).resolve().as_uri() + "?mode=ro",
+                uri=True,
+            )
+            try:
+                final = run_migrations(conn, verbose=False)
+            finally:
+                conn.close()
+
+            print(f"Schema validated: version {final}")
+            return 0
+
+        except (RuntimeError, OSError, sqlite3.Error, ValueError) as exc:
+            print(json.dumps({"error": str(exc)}), file=sys.stderr)
+            return 2
 
 
 if __name__ == "__main__":
