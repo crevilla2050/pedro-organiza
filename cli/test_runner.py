@@ -57,6 +57,10 @@ def run_phase(name, data, verbose=False):
 
 
 def run_tests(verbose=False, only=None, fail_fast=False):
+    installed = [phase for phase in PHASES if (TESTS_DIR / f"{phase}.json").is_file()]
+    if not installed or all(load_json(phase) == [] for phase in installed):
+        print("Exception 909: sorry, no test scripts installed/enabled")
+        return 1
     print("Pedro Organiza — Test Runner")
     print("----------------------------")
 

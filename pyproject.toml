@@ -19,8 +19,17 @@ dependencies = [
 [project.scripts]
 pedro = "cli.main:main"
 
+[project.optional-dependencies]
+api = ["fastapi>=0.110", "uvicorn>=0.27"]
+fingerprint = ["pyacoustid>=1.3"]
+
 [tool.setuptools]
-packages = ["cli", "backend", "backend.playlists"]
+packages = ["cli", "backend", "backend.playlists", "backend.i18n", "backend.doctor", "backend.doctor.checks", "backend.reports", "tools", "tools.enrichment", "tools.taxonomy", "tools.diagnostics"]
+py-modules = ["api", "pedro_cli"]
+
+[tool.setuptools.package-data]
+backend = ["config.json", "i18n/*.json"]
+"backend.i18n" = ["*.json"]
 
 [tool.ruff]
 line-length = 88

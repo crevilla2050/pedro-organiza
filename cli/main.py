@@ -60,6 +60,11 @@ def main():
         help="Show Pedro version"
     )
 
+    test_parser = subparsers.add_parser("test", help="Run installed Pedro test scripts")
+    test_parser.add_argument("--verbose", action="store_true")
+    test_parser.add_argument("--only")
+    test_parser.add_argument("--fail-fast", action="store_true")
+
     subparsers.add_parser(
         "migrate",
         help="Validate database schema compatibility"
@@ -250,6 +255,9 @@ def main():
 
     # ---------------- Parse args ----------------
     args = parser.parse_args()
+    if args.command == "test":
+        from cli.test_runner import run_tests
+        return run_tests(verbose=args.verbose, only=args.only, fail_fast=args.fail_fast)
     if args.command == "apply":
         from pathlib import Path
         from backend.execute_actions import execute_move_batch, validate_execution_schema, unresolved_execution_records
