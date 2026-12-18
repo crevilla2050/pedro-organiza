@@ -1,7 +1,7 @@
 PEDRO ORGANIZA COMMERCIAL LICENSE
 Version 1.0
 
-Copyright (c) 2026 Carlos Revilla - carlosrevilla@gmail.com
+Copyright (c) 2026 Carlos Revilla - carlos.revilla.m@gmail.com
 
 This Commercial License ("License") grants the Licensee the right to use,
 modify, and distribute Pedro Organiza (the "Software") for commercial purposes,
