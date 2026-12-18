@@ -78,8 +78,11 @@ def scan_deletable_dirs(root: Path):
     candidates = []
     skipped = 0
 
-    for current, _, _ in os.walk(root, topdown=False):
-        p = Path(current)
+    from backend.reserved_paths import is_reserved, walk_library
+    directories = [path for path in walk_library(root) if path.is_dir()]
+    if not is_reserved(root):
+        directories.insert(0, Path(root))
+    for p in reversed(directories):
         if directory_is_deletable(p):
             candidates.append(p)
         else:
@@ -95,7 +98,10 @@ def plan_cleanup_actions(db_path: Path, directories):
 
     planned = 0
 
+    from backend.reserved_paths import is_reserved
     for d in directories:
+        if is_reserved(d):
+            continue
         # Prevent duplicate pending delete_dir actions
         exists = c.execute("""
             SELECT 1 FROM actions

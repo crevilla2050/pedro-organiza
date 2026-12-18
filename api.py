@@ -346,7 +346,7 @@ def execution_preview(payload: ExecutionRequest, request: Request):
             return build_export_execution_plan(db, payload.export_preset, payload.roots)
         return build_execution_plan(db, payload.roots, archive_root=payload.archive_root, quarantine_root=payload.quarantine_root)
     except (RuntimeError, ValueError, OSError, sqlite3.Error) as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
+        raise HTTPException(status_code=400, detail=getattr(error, "diagnostic", str(error))) from error
 
 
 @app.post("/execution/apply")
@@ -364,7 +364,7 @@ def execution_apply(payload: ExecutionRequest, request: Request):
         result["counts"] = {key: len(result[key]) for key in ("successful", "failed", "unresolved", "unattempted")}
         return result
     except (RuntimeError, ValueError, OSError, sqlite3.Error) as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
+        raise HTTPException(status_code=400, detail=getattr(error, "diagnostic", str(error))) from error
 
 # ===================== CONSTANTS =====================
 

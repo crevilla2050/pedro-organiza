@@ -17,7 +17,7 @@ def cmd_export_preview(args):
         try:
             preview = build_export_execution_plan(args.db, str(preset_path), args.root)
         except (RuntimeError, ValueError, OSError) as error:
-            print(json.dumps({"error": str(error)}), file=sys.stderr)
+            print(json.dumps({"error": getattr(error, "diagnostic", str(error))}), file=sys.stderr)
             return 2
         print(json.dumps(preview, indent=2))
         return 0
@@ -59,7 +59,7 @@ def cmd_export_apply(args):
         print(json.dumps(result, indent=2))
         return 1 if result["failed"] or result["unresolved"] or result["unattempted"] else 0
     except (RuntimeError, ValueError, OSError, sqlite3.Error) as error:
-        print(json.dumps({"error": str(error)}), file=sys.stderr)
+        print(json.dumps({"error": getattr(error, "diagnostic", str(error))}), file=sys.stderr)
         return 2
 
 

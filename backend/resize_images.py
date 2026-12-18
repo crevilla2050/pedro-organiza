@@ -150,7 +150,8 @@ def main():
     processed = 0
     skipped = 0
 
-    for p in target.rglob("*"):
+    from backend.reserved_paths import walk_library
+    for p in walk_library(target):
         if p.suffix.lower() not in SUPPORTED_EXTS:
             continue
 

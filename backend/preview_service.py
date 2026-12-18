@@ -3,7 +3,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from backend.reserved_paths import is_reserved
 from backend.db_state import get_active_db
+from backend.playlists.resolver import get_database_identity
 
 
 def build_execution_plan(db_path, authorized_roots, limit=None, archive_root=None, quarantine_root=None):
@@ -35,6 +37,10 @@ def build_execution_plan(db_path, authorized_roots, limit=None, archive_root=Non
         required = {"id", "file_id", "action", "src_path", "dst_path", "status"}
         if not required <= cols:
             raise RuntimeError("INCOMPATIBLE_ACTION_SCHEMA")
+        try:
+            database_id = get_database_identity(conn)
+        except sqlite3.Error as exc:
+            raise RuntimeError("INVALID_DATABASE_IDENTITY") from exc
         query = "SELECT id, file_id, action, src_path, dst_path FROM actions WHERE status='pending' ORDER BY id"
         rows = conn.execute(query + (" LIMIT ?" if limit else ""), (limit,) if limit else ()).fetchall()
         file_columns = {
@@ -75,6 +81,8 @@ def build_execution_plan(db_path, authorized_roots, limit=None, archive_root=Non
     destinations = set()
     for row in rows:
         source = Path(row["src_path"] or "")
+        if is_reserved(source):
+            raise RuntimeError("RESERVED_SOURCE")
         if not source.is_absolute() or source.resolve() != source or not source.is_file():
             raise RuntimeError("INVALID_SOURCE")
         if not any(source.is_relative_to(Path(root)) for root in roots):
@@ -84,11 +92,16 @@ def build_execution_plan(db_path, authorized_roots, limit=None, archive_root=Non
             raise RuntimeError("UNSUPPORTED_ACTION")
         mode = delete_modes.get(row["id"])
         role = "archive" if action == "archive" else "quarantine" if action == "quarantine" or mode == "quarantine" else None
-        if role and role not in role_roots:
+        default_deleted = action == "delete" and mode == "quarantine" and "quarantine" not in role_roots
+        if role and role not in role_roots and not default_deleted:
             raise RuntimeError("OPERATION_ROOT_REQUIRED")
         if action != "delete" or mode == "quarantine":
             raw_dst = row["dst_path"]
-            if not raw_dst and mode == "quarantine":
+            if default_deleted:
+                containing = max((Path(root) for root in roots if source.is_relative_to(Path(root))), key=lambda root: len(root.parts))
+                raw_dst = str(containing / ".deleted_files" / f"{row['file_id']}-{source.name}")
+                role = None
+            elif not raw_dst and mode == "quarantine":
                 raw_dst = str(Path(role_roots["quarantine"]) / f"{row['file_id']}-{source.name}")
             if not raw_dst:
                 raise RuntimeError("INVALID_DESTINATION")
@@ -115,14 +128,16 @@ def build_execution_plan(db_path, authorized_roots, limit=None, archive_root=Non
         item = dict(row)
         if action == "delete":
             item["delete_mode"] = mode
-            if mode == "quarantine" and not item["dst_path"]:
-                item["stored_dst_path"] = None
+            if mode == "quarantine" and (default_deleted or not item["dst_path"]):
+                item["stored_dst_path"] = item["dst_path"]
                 item["dst_path"] = raw_dst
         item["source_precondition"] = {"device": st.st_dev, "inode": st.st_ino, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest.hexdigest()}
         items.append(item)
-    plan = {"database": str(db.resolve()), "authorized_roots": sorted(set(roots)), "operation_roots": role_roots, "actions": items}
+    plan = {"database": str(db.resolve()), "database_id": database_id, "authorized_roots": sorted(set(roots)), "operation_roots": role_roots, "actions": items}
     canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-    return {"plan": plan, "plan_hash": hashlib.sha256(canonical).hexdigest()}
+    from backend.capacity import capacity_report
+    return {"plan": plan, "plan_hash": hashlib.sha256(canonical).hexdigest(),
+            "capacity": capacity_report(items, roots)}
 
 
 def preview_apply(limit: int | None = None) -> dict:

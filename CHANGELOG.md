@@ -2,6 +2,18 @@
 Pedro follows semantic versioning.
 Breaking changes will always be clearly documented.
 
+## [0.8.5] — File operations
+
+- Preview and explicitly approve plans before executing supported file operations.
+- Copy and export files while preserving sources and canonical catalog paths.
+- Use quarantine by default; permanent deletion requires separate authorization.
+- Record execution outcomes and block new execution when unresolved operations remain.
+- Support catalog-bound playback preview and the separately configured Dennis integration.
+
+Execution is subject to the Linux, filesystem-permission and exclusive-writer
+constraints documented in `docs/move-safety.md`. Export presets must be supplied
+by the user; see `docs/export-limitations.md` for supported options.
+
 ## [0.8.3] — Deterministic Duplicate Clustering & Advisory Intelligence
 
 This release introduces Pedro’s first complete duplicate clustering engine and expands the system from deterministic execution into deterministic analysis.

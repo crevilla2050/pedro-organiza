@@ -1,3 +1,4 @@
+from backend.reserved_paths import is_reserved, walk_library
 # backend/export_plan_builder.py
 import argparse
 import json
@@ -80,6 +81,7 @@ def build_export_plan(
             lifecycle_state,
             mark_delete
         FROM files
+        WHERE bool_exists = 1
     """).fetchall()
 
     conn.close()
@@ -93,6 +95,8 @@ def build_export_plan(
     for row in rows:
         file_id = row["id"]
         src_path = row["original_path"]
+        if not src_path or is_reserved(src_path):
+            continue
         dst_path = row["recommended_path"]
 
         if not dst_path:
@@ -120,6 +124,8 @@ def build_export_plan(
         if not export_root.is_absolute() or export_root.resolve() != export_root:
             raise ValueError("INVALID_EXPORT_ROOT")
         export_destination = export_root / candidate
+        if is_reserved(export_destination):
+            raise ValueError("RESERVED_EXPORT_DESTINATION")
         if export_destination.resolve() != export_destination:
             raise ValueError("EXPORT_SYMLINK_ESCAPE")
         key = str(candidate)
@@ -144,7 +150,7 @@ def build_export_plan(
     existing_files = {}
 
     if target_root.exists():
-        for p in target_root.rglob("*"):
+        for p in walk_library(target_root):
             if p.is_file():
                 rel = str(p.relative_to(target_root))
                 existing_files[rel] = {
@@ -232,7 +238,7 @@ def build_export_plan(
     orphan_dirs = []
 
     if target_root.exists():
-        for d in sorted(target_root.rglob("*"), reverse=True):
+        for d in sorted(walk_library(target_root), reverse=True):
             if not d.is_dir():
                 continue
 

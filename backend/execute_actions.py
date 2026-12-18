@@ -352,6 +352,9 @@ def locked_authorized_plan(db_path, authorized_roots, approval_hash, limit=None,
                 result = build_export_execution_plan(db, export_preset, authorized_roots)
             else:
                 result = build_execution_plan(db, authorized_roots, limit=limit, archive_root=archive_root, quarantine_root=quarantine_root)
+            from backend.playlists.resolver import get_database_identity
+            if get_database_identity(conn) != result["plan"]["database_id"]:
+                raise RuntimeError("DATABASE_IDENTITY_MISMATCH")
             for item in result["plan"]["actions"]:
                 if item["action"] not in ("move", "copy", "archive", "quarantine", "delete"):
                     raise RuntimeError("UNSUPPORTED_ACTION")
@@ -372,6 +375,8 @@ def locked_authorized_plan(db_path, authorized_roots, approval_hash, limit=None,
             if any(item.get("delete_mode") == "permanent" for item in result["plan"]["actions"]):
                 if not isinstance(permanent_approval, str) or not hmac.compare_digest(result["plan_hash"], permanent_approval):
                     raise RuntimeError("PERMANENT_DELETE_AUTHORIZATION_REQUIRED")
+            from backend.capacity import capacity_report
+            capacity_report(result["plan"]["actions"], authorized_roots, enforce=True)
             yield result
     finally:
         release_lock(lock)
@@ -631,6 +636,8 @@ def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal
                             if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) or _digest_fd(source_fd) != expected["sha256"]:
                                 raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
                             if cross_device:
+                                from backend.capacity import capacity_report
+                                capacity_report([item], authorized_roots, enforce=True)
                                 copied = _copy_across(source_fd, source_dir, source_name, dest_dir, dest_name, temp_name, expected, item, authorized_roots, preserve_source=item["action"] == "copy")
                             else:
                                 _rename_noreplace(source_dir, source_name, dest_dir, dest_name)
@@ -639,6 +646,10 @@ def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal
                             # A success reported as an exception, a replacement,
                             # or relocated parent must never be called failure.
                             try:
+                                from backend.capacity import CapacityError
+                                if isinstance(error, CapacityError):
+                                    record_execution_outcome(conn, journal_id, "failure", json.dumps(error.diagnostic))
+                                    raise
                                 _verify_parent_path(item["src_path"], authorized_roots, source_dir)
                                 _verify_parent_path(item["dst_path"], authorized_roots, dest_dir)
                                 if not cross_device and _known_unmoved(source_dir, source_name, dest_dir, dest_name, source_fd, expected):
@@ -666,6 +677,9 @@ def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal
                                 raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
                         now = utcnow()
                         with conn:
+                            previous_file = conn.execute("SELECT original_path, lifecycle_state, last_update, bool_exists FROM files WHERE id=?", (item["file_id"],)).fetchone()
+                            if previous_file is None:
+                                raise RuntimeError("FILE_PRECONDITION_CHANGED")
                             expected_status = "export_pending" if item.get("export_action") else "pending"
                             a = conn.execute("UPDATE actions SET status='applied', applied_at=?, dst_path=? WHERE id=? AND status=? AND src_path=? AND dst_path IS ?", (now, item["dst_path"], item["id"], expected_status, item["src_path"], item.get("stored_dst_path", item["dst_path"])))
                             if item["action"] == "copy":
@@ -673,7 +687,19 @@ def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal
                             else:
                                 f = conn.execute("UPDATE files SET original_path=?, bool_exists=1, lifecycle_state='applied', last_update=? WHERE id=? AND original_path=? AND bool_exists=1", (item["dst_path"], now, item["file_id"], item["src_path"]))
                                 file_ok = f.rowcount == 1
-                            j = conn.execute("UPDATE execution_journal SET state='success', updated_at=? WHERE id=? AND state='intent'", (now, journal_id))
+                            journal_row = conn.execute("SELECT details FROM execution_journal WHERE id=? AND state='intent'", (journal_id,)).fetchone()
+                            if journal_row is None:
+                                raise RuntimeError("JOURNAL_OUTCOME_NOT_PENDING")
+                            journal_details = json.loads(journal_row[0]) if journal_row[0] else {}
+                            if not isinstance(journal_details, dict):
+                                raise RuntimeError("INVALID_JOURNAL_DETAILS")
+                            journal_details["previous_file_state"] = dict(zip(("original_path", "lifecycle_state", "last_update", "bool_exists"), previous_file))
+                            journal_details["destination_identity"] = {
+                                "device": target.st_dev, "inode": target.st_ino,
+                                "size": target.st_size, "mtime_ns": target.st_mtime_ns,
+                                "sha256": expected["sha256"],
+                            }
+                            j = conn.execute("UPDATE execution_journal SET state='success', updated_at=?, details=? WHERE id=? AND state='intent'", (now, json.dumps(journal_details, sort_keys=True), journal_id))
                             if a.rowcount != 1 or not file_ok or j.rowcount != 1:
                                 raise RuntimeError("RECONCILIATION_FAILED")
                         return {"action_id": item["id"], "journal_id": journal_id, "status": "applied"}
@@ -824,6 +850,8 @@ def execute_move_batch(db_path, authorized_roots, approval_hash, archive_root=No
             journal_id = None
             preconditions_passed = False
             try:
+                from backend.capacity import capacity_report
+                capacity_report([item], authorized_roots, enforce=True)
                 # Check the approved row and source immediately before intent.
                 with sqlite3.connect(Path(db_path).as_uri() + "?mode=rw", uri=True) as conn:
                     conn.execute("PRAGMA foreign_keys=ON")
@@ -906,7 +934,9 @@ def execute_move_batch(db_path, authorized_roots, approval_hash, archive_root=No
                     summary["unattempted"] = [a["file_id"] if export_preset is not None else a["id"] for a in items[index + 1:]]
                     break
                 bucket = "unresolved" if journal_id is not None and state != "failure" else "failed"
-                summary[bucket].append({report_key: report_id, "error": str(error)})
+                from backend.capacity import CapacityError
+                diagnostic = error.diagnostic if isinstance(error, CapacityError) else str(error)
+                summary[bucket].append({report_key: report_id, "error": diagnostic})
                 summary["unattempted"] = [a["file_id"] if export_preset is not None else a["id"] for a in items[index + 1:]]
                 break
         return summary

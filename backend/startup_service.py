@@ -340,7 +340,10 @@ def inspect_source_path(src_path: str) -> Dict[str, Any]:
 
     count = 0
     try:
+        if '.deleted_files' in p.parts:
+            return result
         for root, dirs, files in os.walk(p):
+            dirs[:] = [name for name in dirs if name != '.deleted_files']
             for name in files:
                 if Path(name).suffix.lower() in AUDIO_EXTS:
                     count += 1

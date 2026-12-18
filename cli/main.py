@@ -75,6 +75,27 @@ def main():
         help="Run Pedro system health checks"
     )
 
+    dennis_parser = subparsers.add_parser("dennis", help="Validate, invert and package generic plans with the configured Dennis CLI")
+    dennis_sub = dennis_parser.add_subparsers(dest="dennis_action", required=True)
+    dennis_plan = dennis_sub.add_parser("plan", help="Translate the current authorized preview")
+    dennis_plan.add_argument("--root", action="append", required=True)
+    dennis_plan.add_argument("--archive-root")
+    dennis_plan.add_argument("--quarantine-root")
+    for command in ("validate", "invert"):
+        dennis_sub.add_parser(command).add_argument("plan")
+    reconcile = dennis_sub.add_parser("reconcile", help="Classify recovery evidence without modifying files")
+    reconcile.add_argument("inverse")
+    reconcile.add_argument("--root", action="append", required=True)
+    recover = dennis_sub.add_parser("recover", help="Recover an approved inverse under exclusive library control")
+    recover.add_argument("inverse")
+    recover.add_argument("--root", action="append", required=True)
+    recover.add_argument("--plan", required=True, help="Original approved generic plan")
+    recover.add_argument("--approve-hash", required=True)
+    for command in ("pack", "extract"):
+        item = dennis_sub.add_parser(command)
+        item.add_argument("input")
+        item.add_argument("output")
+
     register_export_subparser(subparsers)
     register_play_subparser(subparsers)
     register_validate_subparser(subparsers)
@@ -227,7 +248,7 @@ def main():
     
 
     apply_parser.add_argument(
-        "--delete-permanent",
+        "--delete-permanent", "--delete-permanently",
         action="store_true",
         help="Permanently delete files instead of quarantining"
     )
@@ -255,6 +276,49 @@ def main():
 
     # ---------------- Parse args ----------------
     args = parser.parse_args()
+    if args.command == "dennis":
+        from backend.dennis_bridge import DennisCLI, DennisError, generic_plan
+        from backend.preview_service import build_execution_plan
+        import tempfile
+        from pathlib import Path
+        try:
+            cli = DennisCLI()
+            if args.dennis_action == "plan":
+                db = get_active_db()
+                if not db:
+                    raise RuntimeError("NO_ACTIVE_DB")
+                snapshot = build_execution_plan(db, args.root, archive_root=args.archive_root, quarantine_root=args.quarantine_root)
+                result = generic_plan(snapshot)
+                with tempfile.TemporaryDirectory(prefix="pedro-dennis-plan-") as tmp:
+                    path = Path(tmp) / "plan.json"
+                    path.write_text(json.dumps(result), encoding="utf-8")
+                    cli.validate(path)
+            elif args.dennis_action == "validate":
+                result = cli.validate(args.plan)
+            elif args.dennis_action == "invert":
+                result = cli.invert(args.plan)
+            elif args.dennis_action in ("reconcile", "recover"):
+                from backend.dennis_reconcile import classify_inverse, recover_inverse
+                cli.validate(args.inverse)
+                db = get_active_db()
+                if not db:
+                    raise RuntimeError("NO_ACTIVE_DB")
+                inverse = json.loads(Path(args.inverse).read_text(encoding="utf-8"))
+                if args.dennis_action == "recover" and cli.invert(args.plan) != inverse:
+                    raise RuntimeError("INVERSE_PLAN_MISMATCH")
+                result = (recover_inverse(db, args.root, inverse, args.approve_hash)
+                          if args.dennis_action == "recover" else classify_inverse(db, args.root, inverse))
+            elif args.dennis_action == "pack":
+                result = cli.pack(args.input, args.output)
+            else:
+                result = cli.extract(args.input, args.output)
+            print(json.dumps(result, ensure_ascii=False))
+            if args.dennis_action == "recover" and any(item["status"] in ("unresolved", "failed", "blocked") for item in result["operations"]):
+                return 1
+            return 0
+        except (DennisError, OSError, ValueError, KeyError, RuntimeError, sqlite3.Error) as exc:
+            print(json.dumps({"error": getattr(exc, "diagnostic", str(exc))}), file=sys.stderr)
+            return 2
     if args.command == "test":
         from cli.test_runner import run_tests
         return run_tests(verbose=args.verbose, only=args.only, fail_fast=args.fail_fast)
@@ -264,7 +328,7 @@ def main():
         from backend.preview_service import build_execution_plan
 
         try:
-            if args.delete_permanent or args.confirm_permanent or args.normalize_art or args.trash_root or args.create_trash_root or args.limit:
+            if args.confirm_permanent or args.normalize_art or args.trash_root or args.create_trash_root or args.limit:
                 raise RuntimeError("UNSUPPORTED_APPLY_OPTION")
             if args.approve_hash is not None and not args.approve_hash:
                 raise RuntimeError("APPROVAL_REQUIRED")
@@ -281,20 +345,33 @@ def main():
             preview = build_execution_plan(db_path, args.root, archive_root=args.archive_root, quarantine_root=args.quarantine_root)
             actions = preview["plan"]["actions"]
             if args.approve_hash is None:
-                print(json.dumps({"mode": "preview", "plan_hash": preview["plan_hash"], "move_count": sum(a["action"] == "move" for a in actions), "actions": actions}, indent=2))
+                print(json.dumps({"mode": "preview", "plan_hash": preview["plan_hash"], "move_count": sum(a["action"] == "move" for a in actions), "actions": actions, "capacity": preview["capacity"]}, indent=2))
                 return 0
             has_permanent = any(a.get("delete_mode") == "permanent" for a in actions)
-            if has_permanent and args.delete_authorization != args.approve_hash:
+            if has_permanent and not args.delete_permanent and args.delete_authorization != args.approve_hash:
                 raise RuntimeError("PERMANENT_DELETE_AUTHORIZATION_REQUIRED")
-            if has_permanent and sys.stdin.isatty():
+            if has_permanent and not args.delete_permanent and sys.stdin.isatty():
                 if input("Type DELETE to authorize permanent deletion: ") != "DELETE":
                     raise RuntimeError("PERMANENT_DELETE_CONFIRMATION_REQUIRED")
-            result = execute_move_batch(db_path, args.root, args.approve_hash, archive_root=args.archive_root, quarantine_root=args.quarantine_root, permanent_approval=args.delete_authorization)
+            result = execute_move_batch(db_path, args.root, args.approve_hash, archive_root=args.archive_root, quarantine_root=args.quarantine_root, permanent_approval=args.approve_hash if args.delete_permanent else args.delete_authorization)
+            eligible = [a for a in actions if a.get("delete_mode") == "quarantine" and a["id"] in result["successful"]]
+            purge = bool(eligible) and not (result["failed"] or result["unresolved"] or result["unattempted"]) and args.delete_permanent
+            if eligible and not purge and not (result["failed"] or result["unresolved"] or result["unattempted"]) and sys.stdin.isatty():
+                try:
+                    purge = input("Permanently erase all deletion backups? Type DELETE to confirm: ") == "DELETE"
+                except EOFError:
+                    purge = False
+            if purge:
+                from backend.dennis_reconcile import purge_backups
+                result["backup_purge"] = purge_backups(db_path, args.root, args.approve_hash)
+                result["unresolved"].extend(result["backup_purge"]["unresolved"])
+            else:
+                result["backup_purge"] = {"purged": [], "retained": [a["id"] for a in eligible]}
             result["counts"] = {key: len(result[key]) for key in ("successful", "failed", "unresolved", "unattempted")}
             print(json.dumps(result, indent=2))
             return 1 if result["failed"] or result["unresolved"] or result["unattempted"] else 0
         except (RuntimeError, OSError, sqlite3.Error, ValueError) as error:
-            print(json.dumps({"error": str(error)}), file=sys.stderr)
+            print(json.dumps({"error": getattr(error, "diagnostic", str(error))}), file=sys.stderr)
             return 2
     if args.command == "version":
         print(importlib.metadata.version("pedro-organiza"))
@@ -312,7 +389,7 @@ def main():
             try:
                 result = activate_pedro_db(args.path)
             except (RuntimeError, OSError, sqlite3.Error, ValueError) as exc:
-                print(json.dumps({"error": str(exc)}), file=sys.stderr)
+                print(json.dumps({"error": getattr(exc, "diagnostic", str(exc))}), file=sys.stderr)
                 return 2
 
             print(f"{msg('DB_SET')}: {result['active_db_path']}")
@@ -614,7 +691,7 @@ def main():
             return 0
 
         except (RuntimeError, OSError, sqlite3.Error, ValueError) as exc:
-            print(json.dumps({"error": str(exc)}), file=sys.stderr)
+            print(json.dumps({"error": getattr(exc, "diagnostic", str(exc))}), file=sys.stderr)
             return 2
 
 

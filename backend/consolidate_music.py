@@ -691,6 +691,9 @@ def analyze_files(
     lifecycle_state="ANALYZED",
     create_actions=True,
 ):
+    from backend.reserved_paths import is_reserved
+    if src and is_reserved(src):
+        raise RuntimeError("RESERVED_LIBRARY_PATH")
     ALLOWED_DB_MODES = {"full", "schema-only", "db-update-only", "normalize-only"}
 
     if db_mode not in ALLOWED_DB_MODES:
@@ -745,7 +748,8 @@ def analyze_files(
             if not src:
                 raise RuntimeError("src must be provided for db_mode = " + db_mode)
 
-            audio_list = [p for p in Path(src).rglob("*") if is_audio_file(p)]
+            from backend.reserved_paths import walk_library
+            audio_list = [p for p in walk_library(src) if is_audio_file(p)]
             log({"key": MSG_FOUND_AUDIO_FILES, "params": {"count": len(audio_list)}})
 
             for p in maybe_progress(audio_list, "Analyzing", progress):

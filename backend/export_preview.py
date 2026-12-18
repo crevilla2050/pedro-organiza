@@ -4,6 +4,8 @@ import hashlib
 from pathlib import Path
 from typing import Dict, List, Any
 
+from backend.reserved_paths import is_reserved
+from backend.playlists.resolver import get_database_identity
 from backend.export_layout import resolve_layout_path
 from backend.export_conflicts import detect_conflicts
 from backend.export_hashing import canonical_json, sha256_hex
@@ -40,7 +42,7 @@ def fetch_export_candidates(conn: sqlite3.Connection) -> List[sqlite3.Row]:
     - Not quarantined
     """
 
-    return conn.execute("""
+    rows = conn.execute("""
         SELECT
             id,
             original_path,
@@ -56,6 +58,7 @@ def fetch_export_candidates(conn: sqlite3.Connection) -> List[sqlite3.Row]:
           AND mark_delete = 0
           AND (quarantined_path IS NULL OR quarantined_path = '')
     """).fetchall()
+    return [row for row in rows if row["original_path"] and not is_reserved(row["original_path"])]
 
 
 # ---------------------------------------------------------
@@ -84,6 +87,8 @@ def build_preview(db_path: str, preset_path: str) -> Dict[str, Any]:
         if export_rel.is_absolute() or ".." in export_rel.parts or not export_rel.parts:
             raise ValueError("INVALID_EXPORT_LAYOUT")
         export_abs = target_root / export_rel
+        if is_reserved(export_abs):
+            raise ValueError("RESERVED_EXPORT_DESTINATION")
         if export_abs.resolve() != export_abs:
             raise ValueError("EXPORT_SYMLINK_ESCAPE")
 
@@ -157,6 +162,7 @@ def build_export_execution_plan(db_path, preset_path, authorized_roots):
         raise RuntimeError("EXPORT_DESTINATION_COLLISION")
     conn = connect_db(db_path)
     try:
+        database_id = get_database_identity(conn)
         active_paths = {
             row[0] for row in conn.execute(
                 "SELECT original_path FROM files WHERE bool_exists=1"
@@ -186,7 +192,9 @@ def build_export_execution_plan(db_path, preset_path, authorized_roots):
         if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
             raise RuntimeError("SOURCE_CHANGED")
         actions.append({"id": -entry["file_id"], "file_id": entry["file_id"], "action": "copy", "src_path": str(source), "dst_path": str(destination), "source_precondition": {"device": st.st_dev, "inode": st.st_ino, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest.hexdigest()}})
-    plan = {"database": str(Path(db_path).resolve()), "authorized_roots": sorted({str(root) for root in roots}), "export_root": str(target_root), "actions": actions}
-    return {"plan": plan, "plan_hash": sha256_hex(canonical_json(plan))}
+    plan = {"database": str(Path(db_path).resolve()), "database_id": database_id, "authorized_roots": sorted({str(root) for root in roots}), "export_root": str(target_root), "actions": actions}
+    from backend.capacity import capacity_report
+    return {"plan": plan, "plan_hash": sha256_hex(canonical_json(plan)),
+            "capacity": capacity_report(actions, roots)}
 
 
