@@ -70,13 +70,13 @@ def load_manifest(filename):
 
 
 @contextmanager
-def catalog(db_path, *, write=False):
+def catalog(db_path, *, write=False, check_same_thread=True):
     if not isinstance(db_path, str) or not db_path:
         raise ValueError("Active database is not configured")
     path = Path(db_path)
     if not path.is_absolute() or not path.is_file():
         raise ValueError("Active database not found")
-    conn = sqlite3.connect(path.as_uri() + ("?mode=rw" if write else "?mode=ro"), uri=True, isolation_level=None)
+    conn = sqlite3.connect(path.as_uri() + ("?mode=rw" if write else "?mode=ro"), uri=True, isolation_level=None, check_same_thread=check_same_thread)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA foreign_keys=ON")
@@ -93,11 +93,13 @@ def catalog(db_path, *, write=False):
 
 
 @contextmanager
-def transaction(conn):
+def transaction(conn, expected_database_id=None):
     if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
         raise RuntimeError("Mixtape writes require foreign keys")
     conn.execute("BEGIN IMMEDIATE")
     try:
+        if expected_database_id is not None and get_database_identity(conn) != expected_database_id:
+            raise ValueError("DATABASE_IDENTITY_MISMATCH")
         yield
         conn.commit()
     except BaseException:
@@ -110,7 +112,10 @@ def _now():
 
 
 def _playlist(conn, name):
-    row = conn.execute("SELECT id, name, description, created_at, last_update FROM playlists WHERE name=?", (_name(name),)).fetchone()
+    if type(name) is int:
+        row = conn.execute("SELECT id, name, description, created_at, last_update FROM playlists WHERE id=?", (_positive_id(name, "mixtape_id"),)).fetchone()
+    else:
+        row = conn.execute("SELECT id, name, description, created_at, last_update FROM playlists WHERE name=?", (_name(name),)).fetchone()
     if row is None:
         raise ValueError("Mixtape not found")
     return row
@@ -139,8 +144,8 @@ def _validate_references(conn, entries):
     return active
 
 
-def create(conn, name, description=None):
-    with transaction(conn):
+def create(conn, name, description=None, *, expected_database_id=None):
+    with transaction(conn, expected_database_id):
         playlist_id = _insert(conn, name, description)
     return {"id": playlist_id, "name": name}
 
@@ -178,28 +183,28 @@ def show(conn, name):
     return {**dict(row), "database_id": database_id, "entries": entries}
 
 
-def rename(conn, name, new_name):
+def rename(conn, name, new_name, *, expected_database_id=None):
     _name(new_name)
-    with transaction(conn):
+    with transaction(conn, expected_database_id):
         row = _playlist(conn, name)
         conn.execute("UPDATE playlists SET name=?, last_update=? WHERE id=?", (new_name, _now(), row["id"]))
     return {"id": row["id"], "name": new_name}
 
 
-def duplicate(conn, name, new_name):
-    with transaction(conn):
+def duplicate(conn, name, new_name, *, expected_database_id=None):
+    with transaction(conn, expected_database_id):
         row = _playlist(conn, name)
         playlist_id = _insert(conn, new_name, row["description"])
         conn.execute("INSERT INTO playlist_tracks (playlist_id, file_id, position) SELECT ?, file_id, position FROM playlist_tracks WHERE playlist_id=? ORDER BY position, id", (playlist_id, row["id"]))
     return {"id": playlist_id, "name": new_name}
 
 
-def add(conn, name, database_id, file_ids):
+def add(conn, name, database_id, file_ids, *, expected_database_id=None):
     validate_database_id(database_id)
     if not file_ids:
         raise ValueError("At least one file ID is required")
     entries = [{"database_id": database_id, "file_id": _positive_id(value, "file_id")} for value in file_ids]
-    with transaction(conn):
+    with transaction(conn, expected_database_id):
         row = _playlist(conn, name)
         _validate_references(conn, entries)
         position = conn.execute("SELECT COALESCE(MAX(position), 0) FROM playlist_tracks WHERE playlist_id=?", (row["id"],)).fetchone()[0]
@@ -224,9 +229,9 @@ def _set_positions(conn, playlist_id, entry_ids):
         conn.execute("UPDATE playlist_tracks SET position=? WHERE playlist_id=? AND id=?", (position, playlist_id, entry_id))
 
 
-def remove(conn, name, entry_id):
+def remove(conn, name, entry_id, *, expected_database_id=None):
     _positive_id(entry_id, "entry_id")
-    with transaction(conn):
+    with transaction(conn, expected_database_id):
         row = _playlist(conn, name)
         if not conn.execute("DELETE FROM playlist_tracks WHERE playlist_id=? AND id=?", (row["id"], entry_id)).rowcount:
             raise ValueError("Mixtape entry not found")
@@ -236,10 +241,10 @@ def remove(conn, name, entry_id):
     return {"removed": entry_id}
 
 
-def reorder(conn, name, entry_id, to_position):
+def reorder(conn, name, entry_id, to_position, *, expected_database_id=None):
     _positive_id(entry_id, "entry_id")
     _positive_id(to_position, "to_position")
-    with transaction(conn):
+    with transaction(conn, expected_database_id):
         row = _playlist(conn, name)
         ids = [r[0] for r in conn.execute("SELECT id FROM playlist_tracks WHERE playlist_id=? ORDER BY position, id", (row["id"],))]
         if entry_id not in ids:
@@ -253,8 +258,8 @@ def reorder(conn, name, entry_id, to_position):
     return {"entry_id": entry_id, "position": to_position}
 
 
-def delete(conn, name):
-    with transaction(conn):
+def delete(conn, name, *, expected_database_id=None):
+    with transaction(conn, expected_database_id):
         row = _playlist(conn, name)
         conn.execute("DELETE FROM playlists WHERE id=?", (row["id"],))
     return {"deleted": row["name"]}
@@ -268,11 +273,11 @@ def export_manifest(conn, name):
     return validate_manifest({"schema": SCHEMA, "name": row["name"], "metadata": metadata, "entries": entries})
 
 
-def import_manifest(conn, data, name=None):
+def import_manifest(conn, data, name=None, *, expected_database_id=None):
     validate_manifest(data)
     target = _name(data["name"] if name is None else name)
     entries = data["entries"]
-    with transaction(conn):
+    with transaction(conn, expected_database_id):
         _validate_references(conn, entries)
         playlist_id = _insert(conn, target, data.get("metadata", {}).get("description"))
         for position, entry in enumerate(entries, 1):

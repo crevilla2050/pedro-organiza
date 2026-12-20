@@ -1681,3 +1681,115 @@ def save_apply_report(report: ApplyRunReport) -> str:
 
 
 # ===================== END =====================
+
+# Mixtape endpoints share the CLI's catalog service and persistence rules.
+from backend.playlists import mixtape as mixtape_service
+from pydantic import ConfigDict, StrictStr, conint
+
+MixtapeId = conint(strict=True, ge=1, le=mixtape_service.MAX_ID)
+
+
+class MixtapeNameBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: StrictStr
+
+
+class MixtapeCreateBody(MixtapeNameBody):
+    description: Optional[StrictStr] = None
+
+
+class MixtapeAddBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    database_id: StrictStr
+    file_ids: list[MixtapeId]
+
+
+class MixtapePositionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    position: MixtapeId
+
+
+def mixtape_catalog(request: Request, database_id: str = Header(..., alias="X-Pedro-Database-Id")):
+    try:
+        validate_database_id(database_id)
+        with mixtape_service.catalog(get_active_db_path(), write=request.method not in ("GET", "HEAD"), check_same_thread=False) as conn:
+            if get_database_identity(conn) != database_id:
+                raise ValueError("DATABASE_IDENTITY_MISMATCH")
+            yield conn, database_id
+    except ValueError as error:
+        message = str(error)
+        status = 409 if message == "DATABASE_IDENTITY_MISMATCH" else 404 if message in ("Mixtape not found", "Mixtape entry not found") else 400
+        raise HTTPException(status_code=status, detail=message) from error
+    except sqlite3.IntegrityError as error:
+        raise HTTPException(status_code=409, detail="Mixtape conflicts with an existing record") from error
+    except (sqlite3.Error, RuntimeError) as error:
+        raise HTTPException(status_code=409, detail="Active database unavailable or incompatible") from error
+
+
+@app.get("/mixtapes")
+def api_list_mixtapes(bound=Depends(mixtape_catalog)):
+    conn, identity = bound
+    return {"database_id": identity, "mixtapes": mixtape_service.list_mixtapes(conn)}
+
+
+@app.post("/mixtapes", status_code=201)
+def api_create_mixtape(body: MixtapeCreateBody, bound=Depends(mixtape_catalog)):
+    conn, identity = bound
+    return mixtape_service.create(conn, body.name, body.description, expected_database_id=identity)
+
+
+@app.post("/mixtapes/import", status_code=201)
+def api_import_mixtape(manifest: Dict[str, Any], bound=Depends(mixtape_catalog)):
+    conn, identity = bound
+    return mixtape_service.import_manifest(conn, manifest, expected_database_id=identity)
+
+
+@app.get("/mixtapes/{mixtape_id}")
+def api_show_mixtape(mixtape_id: int, bound=Depends(mixtape_catalog)):
+    conn, _ = bound
+    result = mixtape_service.show(conn, mixtape_id)
+    for entry in result["entries"]:
+        entry.pop("original_path", None)
+    return result
+
+
+@app.patch("/mixtapes/{mixtape_id}")
+def api_rename_mixtape(mixtape_id: int, body: MixtapeNameBody, bound=Depends(mixtape_catalog)):
+    conn, identity = bound
+    return mixtape_service.rename(conn, mixtape_id, body.name, expected_database_id=identity)
+
+
+@app.post("/mixtapes/{mixtape_id}/duplicate", status_code=201)
+def api_duplicate_mixtape(mixtape_id: int, body: MixtapeNameBody, bound=Depends(mixtape_catalog)):
+    conn, identity = bound
+    return mixtape_service.duplicate(conn, mixtape_id, body.name, expected_database_id=identity)
+
+
+@app.post("/mixtapes/{mixtape_id}/entries")
+def api_add_mixtape_entries(mixtape_id: int, body: MixtapeAddBody, bound=Depends(mixtape_catalog)):
+    conn, identity = bound
+    return mixtape_service.add(conn, mixtape_id, body.database_id, body.file_ids, expected_database_id=identity)
+
+
+@app.delete("/mixtapes/{mixtape_id}/entries/{entry_id}")
+def api_remove_mixtape_entry(mixtape_id: int, entry_id: int, bound=Depends(mixtape_catalog)):
+    conn, identity = bound
+    return mixtape_service.remove(conn, mixtape_id, entry_id, expected_database_id=identity)
+
+
+@app.patch("/mixtapes/{mixtape_id}/entries/{entry_id}")
+def api_reorder_mixtape_entry(mixtape_id: int, entry_id: int, body: MixtapePositionBody, bound=Depends(mixtape_catalog)):
+    conn, identity = bound
+    return mixtape_service.reorder(conn, mixtape_id, entry_id, body.position, expected_database_id=identity)
+
+
+@app.delete("/mixtapes/{mixtape_id}")
+def api_delete_mixtape(mixtape_id: int, bound=Depends(mixtape_catalog)):
+    conn, identity = bound
+    return mixtape_service.delete(conn, mixtape_id, expected_database_id=identity)
+
+
+@app.get("/mixtapes/{mixtape_id}/export")
+def api_export_mixtape(mixtape_id: int, bound=Depends(mixtape_catalog)):
+    conn, _ = bound
+    return mixtape_service.export_manifest(conn, mixtape_id)

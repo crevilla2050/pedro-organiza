@@ -88,3 +88,37 @@ Migration, concurrency, backup and entitlement-expiry behavior require review
 before implementation. Existing Mixtapes, playback and CLI JSON import/export
 must remain accessible if a GUI entitlement expires. No multi-library or
 commercial behavior is implemented here.
+
+## Mixtape HTTP API
+
+Every request must include `X-Pedro-Database-Id` with the UUID of the active
+catalog. The existing `GET /startup/current-db` response supplies it as
+`environment.database_id`, including for an empty catalog. A different active
+catalog is rejected with HTTP 409. Catalog UUIDs
+are preserved in backups and clones; divergent copies with the same UUID cannot
+be distinguished by this mechanism. Write transactions check the UUID again
+after obtaining their SQLite write lock.
+
+| Method | Path | JSON body |
+| --- | --- | --- |
+| GET | `/mixtapes` | — |
+| POST | `/mixtapes` | `{"name":"Drive","description":"Evening"}` |
+| GET | `/mixtapes/{id}` | — |
+| PATCH | `/mixtapes/{id}` | `{"name":"Night drive"}` |
+| POST | `/mixtapes/{id}/duplicate` | `{"name":"Copy"}` |
+| POST | `/mixtapes/{id}/entries` | `{"database_id":"<UUID>","file_ids":[42,42]}` |
+| DELETE | `/mixtapes/{id}/entries/{entry_id}` | — |
+| PATCH | `/mixtapes/{id}/entries/{entry_id}` | `{"position":1}` |
+| DELETE | `/mixtapes/{id}` | — |
+| POST | `/mixtapes/import` | A `pedro.mixtape.v1` JSON object |
+| GET | `/mixtapes/{id}/export` | — |
+
+Mixtape IDs and membership entry IDs are stable catalog identifiers. Entries
+in the detail response are ordered and carry both IDs, their position,
+recording database/file identity, display metadata and availability; physical
+paths are omitted. Missing audio does not remove membership. Export returns the
+same path-free interchange manifest as the CLI. Import rejects unsupported
+foreign-catalog references atomically; it does not accept server paths.
+Malformed requests return 400 or 422, absent Mixtapes or entries return 404,
+and conflicts or stale identities return 409. The API does not copy, modify or
+delete audio.
