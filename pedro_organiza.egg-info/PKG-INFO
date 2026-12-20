@@ -1,6 +1,6 @@
 Metadata-Version: 2.4
 Name: pedro-organiza
-Version: 0.8.0
+Version: 0.8.6
 Requires-Python: >=3.10
 License-File: LICENCE
 Requires-Dist: pydantic>=2.0
