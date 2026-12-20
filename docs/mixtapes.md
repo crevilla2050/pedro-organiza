@@ -122,3 +122,21 @@ foreign-catalog references atomically; it does not accept server paths.
 Malformed requests return 400 or 422, absent Mixtapes or entries return 404,
 and conflicts or stale identities return 409. The API does not copy, modify or
 delete audio.
+
+## Stored Mixtape playback
+
+`pedro play --mixtape "Evening Drive"` takes an ordered membership snapshot
+from the active catalog, then resolves each occurrence by that catalog UUID and
+file ID before invoking `ffplay`. Repeated entries play repeatedly. Unavailable
+entries are reported and skipped; a Mixtape with no playable entries returns a
+nonzero exit status. A catalog switch stops the current player and prevents the next occurrence.
+No supplied manifest path is used for this command. Editing the saved Mixtape
+after playback begins does not alter the snapshot.
+
+The existing `GET /mixtapes/{id}` API is the queue source for the Starter UI.
+Each ordered entry includes its membership `entry_id`, catalog `database_id`,
+`file_id`, display metadata, and `availability`. A client snapshots these
+entries before playback, identifies an occurrence by membership ID, and streams
+through the existing `/audio/{file_id}?database_id=<UUID>` endpoint. No new API
+or schema is required. The UI skips entries known to be unavailable, stops when
+its catalog identity changes or cannot be verified, and does not mutate audio.

@@ -7,6 +7,8 @@ from contextlib import closing
 
 from backend.db_state import get_active_db
 from backend.playlists.contract import load_playlist
+from backend.playlists import mixtape
+from backend.playlists.resolver import get_database_identity
 from backend.playlists.resolver import (
     open_catalog_readonly,
     resolve_track,
@@ -34,6 +36,8 @@ def register_play_subparser(subparsers):
         help="Path to a Pedro JSON playlist",
     )
 
+    source.add_argument("--mixtape", metavar="NAME", help="Play a stored Mixtape from the active catalog")
+
     parser.set_defaults(func=handle_play)
 
 
@@ -47,18 +51,32 @@ def open_playback_db():
 
 
 
-def play_file(player, path):
-    return subprocess.run(
-        [
-            player,
-            "-nodisp",
-            "-autoexit",
-            "-loglevel", "error",
-            "-protocol_whitelist", "file",
-            "-i", str(path),
-        ],
-        check=False,
-    ).returncode
+def play_file(player, path, *, validate=None):
+    command = [
+        player,
+        "-nodisp",
+        "-autoexit",
+        "-loglevel", "error",
+        "-protocol_whitelist", "file",
+        "-i", str(path),
+    ]
+    if validate is None:
+        return subprocess.run(command, check=False).returncode
+    process = subprocess.Popen(command)
+    try:
+        while True:
+            try:
+                return process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                validate()
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
 
 
 def play_playlist(player, playlist, conn=None):
@@ -119,8 +137,61 @@ def play_playlist(player, playlist, conn=None):
     return 0 if played or total == 0 else 1
 
 
+
+def play_mixtape(player, name):
+    """Play a catalog-bound membership snapshot; never use supplied paths."""
+    with mixtape.catalog(get_active_db()) as conn:
+        snapshot = mixtape.show(conn, name)
+    database_id = snapshot["database_id"]
+    entries = snapshot["entries"]
+    played = skipped = failed = 0
+
+    def active_catalog():
+        current_path = get_active_db()
+        if not current_path:
+            raise RuntimeError("Active catalog changed during playback")
+        current = open_catalog_readonly(current_path)
+        try:
+            if get_database_identity(current) != database_id:
+                raise RuntimeError("Active catalog changed during playback")
+        except BaseException:
+            current.close()
+            raise
+        return current
+
+    def validate_catalog():
+        with closing(active_catalog()):
+            pass
+
+    print(f"Mixtape tracks: {len(entries)}", flush=True)
+    for index, entry in enumerate(entries, 1):
+        with closing(active_catalog()) as current:
+            path, warning = resolve_track({"id": entry["file_id"]}, current, database_id=database_id)
+        prefix = f"[{index}/{len(entries)}]"
+        if path is None:
+            print(f"{prefix} WARNING: {warning or 'Catalog track unavailable'}", file=sys.stderr, flush=True)
+            skipped += 1
+            continue
+        print(f"{prefix} Playing: {path.name}", flush=True)
+        result = play_file(player, path, validate=validate_catalog)
+        if result < 0:
+            return 128 - result
+        if result:
+            failed += 1
+            print(f"{prefix} WARNING: Playback failed. Skipping.", file=sys.stderr, flush=True)
+        else:
+            played += 1
+    print(f"\nPlayback completed.\nTracks played:  {played}\nTracks skipped: {skipped}\nTracks failed:  {failed}")
+    return 0 if played else 1
+
+
 def handle_play(args):
     try:
+        if getattr(args, "mixtape", None) is not None:
+            player = shutil.which("ffplay")
+            if not player:
+                raise RuntimeError("FFplay is not installed or available in PATH")
+            return play_mixtape(player, args.mixtape)
         if args.file is not None:
             playlist = load_playlist(args.file)
         else:
