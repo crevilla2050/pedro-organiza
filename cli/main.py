@@ -11,6 +11,7 @@ from cli.genres import register_genres_commands, handle_genres
 from cli.export_cli import register_export_subparser
 from cli.play_cli import register_play_subparser
 from cli.validate_cli import register_validate_subparser
+from cli.mixtape_cli import register_mixtape_subparser
 
 from backend.db_state import set_active_db, get_active_db, clear_active_db
 from backend.startup_service import inspect_pedro_db
@@ -99,6 +100,7 @@ def main():
     register_export_subparser(subparsers)
     register_play_subparser(subparsers)
     register_validate_subparser(subparsers)
+    register_mixtape_subparser(subparsers)
 
     # ---------------- DB commands ----------------
     db_parser = subparsers.add_parser(
