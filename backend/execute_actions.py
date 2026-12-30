@@ -458,6 +458,13 @@ def _copy_across(source_fd, source_dir, source_name, dest_dir, dest_name, temp_n
         if _digest_fd(temp_fd) != expected["sha256"]:
             raise RuntimeError("COPY_VERIFICATION_FAILED")
         _verify_parent_path(item["dst_path"], roots, dest_dir)
+        staged = os.stat(temp_name, dir_fd=dest_dir, follow_symlinks=False)
+        if not os.path.samestat(staged, temporary_stat) or staged.st_nlink != 1:
+            raise RuntimeError("TEMPORARY_FILE_CHANGED")
+        _verify_parent_path(item["src_path"], roots, source_dir)
+        current = os.stat(source_name, dir_fd=source_dir, follow_symlinks=False)
+        if not os.path.samestat(current, source_stat) or current.st_ctime_ns != source_stat.st_ctime_ns:
+            raise RuntimeError("SOURCE_PRECONDITION_CHANGED")
         _rename_noreplace(dest_dir, temp_name, dest_dir, dest_name)
         os.fsync(dest_dir)
         _verify_parent_path(item["dst_path"], roots, dest_dir)
@@ -481,7 +488,104 @@ def _same_filesystem(source_stat, dest_dir):
     return source_stat.st_dev == os.fstat(dest_dir).st_dev
 
 
-def _validate_final_preconditions(conn, item, journal_id, approval_hash):
+def _require_bound_action(conn, item, binding):
+    from backend.lock_service import require_owned
+    from backend.playlists.resolver import get_database_identity
+
+    require_owned("workstation-scan")
+    require_owned("apply")
+    run, ordinal, database_id = binding
+    if item["action"] != "copy" or get_database_identity(conn) != database_id:
+        raise RuntimeError("INVALID_BOUND_COPY")
+    row = conn.execute(
+        "SELECT o.run_uuid, o.ordinal, r.database_id FROM organization_operations o "
+        "JOIN organization_runs r ON r.run_uuid=o.run_uuid "
+        "JOIN pedro_environment e ON e.id=1 AND e.last_scan_uuid=r.scan_uuid "
+        "WHERE o.action_id=?", (item["id"],),
+    ).fetchone()
+    if row != (run, ordinal, database_id):
+        raise RuntimeError("BINDING_CHANGED")
+
+
+def execute_bound_copy(db_path, roots, plan_hash, plan):
+    """Internal executor for a freshly authorized local binding under both locks.
+
+    Never promote bound actions into the ordinary execution queue. Stop on
+    the first exception and leave uncertain intents for explicit inspection.
+    """
+    from contextlib import closing
+    from backend.capacity import capacity_report
+    from backend.lock_service import require_owned
+    from backend.preview_service import build_execution_plan
+
+    require_owned("workstation-scan")
+    require_owned("apply")
+    if sys.platform != "linux":
+        raise RuntimeError("UNSUPPORTED_PLATFORM")
+    source, destination = map(Path, roots)
+    if source.is_relative_to(destination) or destination.is_relative_to(source):
+        raise RuntimeError("OVERLAPPING_ROOTS")
+    roots = [str(source), str(destination)]
+    db = Path(db_path)
+    if not plan["actions"] or db.resolve(strict=True) != db:
+        raise RuntimeError("INVALID_BOUND_COPY")
+    outcomes = []
+    with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True)) as conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA synchronous=FULL")
+        validate_execution_schema(conn)
+        row = conn.execute(
+            "SELECT run_uuid FROM organization_operations WHERE action_id=?",
+            (plan["actions"][0]["id"],),
+        ).fetchone()
+        if not row:
+            raise RuntimeError("BOUND_PLAN_INCOMPLETE")
+        run = row[0]
+        rebuilt = build_execution_plan(db, roots, binding_run_uuid=run)
+        if rebuilt["plan"] != plan or not hmac.compare_digest(rebuilt["plan_hash"], plan_hash):
+            raise RuntimeError("BOUND_PLAN_CHANGED")
+        actions = rebuilt["plan"]["actions"]
+        if unresolved_execution_records(conn) or conn.execute(
+            "SELECT 1 FROM execution_journal j JOIN organization_operations o "
+            "ON o.action_id=j.action_id WHERE o.run_uuid=? LIMIT 1", (run,),
+        ).fetchone():
+            raise RuntimeError("EXECUTION_ALREADY_RECORDED")
+        for ordinal, item in enumerate(actions):
+            _require_bound_action(conn, item, (run, ordinal, plan["database_id"]))
+            if (not Path(item["src_path"]).is_relative_to(source)
+                    or not Path(item["dst_path"]).is_relative_to(destination)):
+                raise RuntimeError("BOUND_ROOT_MISMATCH")
+            # Reject known unsupported metadata before even the first intent.
+            src = Path(item["src_path"])
+            info = src.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise RuntimeError("UNSUPPORTED_BOUND_SOURCE")
+            if info.st_mode & (stat.S_ISUID | stat.S_ISGID) or os.listxattr(src, follow_symlinks=False):
+                raise RuntimeError("CROSS_FILESYSTEM_EXTENDED_METADATA_UNSUPPORTED")
+        capacity_report(actions, roots, enforce=True)
+
+        for ordinal, item in enumerate(actions):
+            binding = (run, ordinal, plan["database_id"])
+            parent = Path(item["dst_path"]).parent
+            temp_name = f".pedro-copy-{uuid.uuid4().hex}.tmp"
+            details = json.dumps({"run_uuid": run, "destination_parent": str(parent),
+                                  "temporary_path": str(parent / temp_name)})
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute("SELECT 1 FROM execution_journal WHERE action_id=?",
+                                (item["id"],)).fetchone():
+                    raise RuntimeError("EXECUTION_ALREADY_RECORDED")
+                journal_id = record_execution_intent(conn, plan_hash, item, details, commit=False)
+                _validate_final_preconditions(conn, item, journal_id, plan_hash, binding=binding)
+            fd, _ = _create_authorized_parent(item["dst_path"], roots, conn, journal_id)
+            os.close(fd)
+            outcomes.append(_execute_locked_move(
+                db, roots, plan_hash, item, journal_id, temp_name, binding=binding,
+            ))
+    return outcomes
+
+
+def _validate_final_preconditions(conn, item, journal_id, approval_hash, *, binding=None):
     """Revalidate approved database state under the write reservation."""
     if not conn.in_transaction:
         raise RuntimeError("EXECUTION_TRANSACTION_REQUIRED")
@@ -490,6 +594,9 @@ def _validate_final_preconditions(conn, item, journal_id, approval_hash):
 
     is_export = bool(item.get("export_action"))
     expected_status = "export_pending" if is_export else "pending"
+    if binding is not None:
+        _require_bound_action(conn, item, binding)
+        expected_status = "binding_pending"
 
     row = conn.execute(
         "SELECT file_id, action, src_path, dst_path, status "
@@ -580,7 +687,7 @@ def _validate_final_preconditions(conn, item, journal_id, approval_hash):
         raise RuntimeError("JOURNAL_PRECONDITION_CHANGED")
 
 
-def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal_id=None, temp_name=None):
+def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal_id=None, temp_name=None, *, binding=None):
     """Execute an already-authorized action while the caller holds the lock."""
     if sys.platform != "linux":
         raise RuntimeError("UNSUPPORTED_PLATFORM")
@@ -593,7 +700,7 @@ def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal
         try:
             dest_dir, dest_name = open_authorized_parent(item["dst_path"], authorized_roots)
             try:
-                source_fd = os.open(source_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=source_dir)
+                source_fd = os.open(source_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source_dir)
                 try:
                     st = os.fstat(source_fd)
                     expected = item["source_precondition"]
@@ -617,7 +724,7 @@ def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal
                         conn.execute("PRAGMA synchronous=FULL")
                         try:
                             conn.execute("BEGIN IMMEDIATE")
-                            _validate_final_preconditions(conn, item, journal_id, approval_hash)
+                            _validate_final_preconditions(conn, item, journal_id, approval_hash, binding=binding)
                             _verify_parent_path(item["src_path"], authorized_roots, source_dir)
                             _verify_parent_path(item["dst_path"], authorized_roots, dest_dir)
                             current = os.stat(source_name, dir_fd=source_dir, follow_symlinks=False)
@@ -669,6 +776,8 @@ def _execute_locked_move(db_path, authorized_roots, approval_hash, item, journal
                             if previous_file is None:
                                 raise RuntimeError("FILE_PRECONDITION_CHANGED")
                             expected_status = "export_pending" if item.get("export_action") else "pending"
+                            if binding is not None:
+                                expected_status = "binding_pending"
                             a = conn.execute("UPDATE actions SET status='applied', applied_at=?, dst_path=? WHERE id=? AND status=? AND src_path=? AND dst_path IS ?", (now, item["dst_path"], item["id"], expected_status, item["src_path"], item.get("stored_dst_path", item["dst_path"])))
                             if item["action"] == "copy":
                                 file_ok = conn.execute("SELECT 1 FROM files WHERE id=? AND original_path=? AND bool_exists=1", (item["file_id"], item["src_path"])).fetchone() is not None

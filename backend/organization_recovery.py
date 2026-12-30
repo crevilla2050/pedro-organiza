@@ -503,6 +503,23 @@ def discover_active_run(*, review_run_id=None):
         with closing(open_catalog_readonly(active)) as conn:
             conn.execute("BEGIN")
 
+            copy = conn.execute("""
+                SELECT r.run_uuid, COUNT(*), COUNT(j.id),
+                    SUM(CASE WHEN j.state='success' AND a.status='applied' THEN 1 ELSE 0 END)
+                FROM organization_runs r JOIN pedro_environment e
+                  ON e.database_id=r.database_id AND e.last_scan_uuid=r.scan_uuid
+                JOIN organization_operations o ON o.run_uuid=r.run_uuid
+                JOIN actions a ON a.id=o.action_id
+                LEFT JOIN execution_journal j ON j.action_id=a.id AND j.operation='copy'
+                WHERE e.id=1 GROUP BY r.run_uuid HAVING COUNT(j.id)>0
+            """).fetchone()
+            if copy:
+                run_id = validate_database_id(copy[0])
+                if copy[1] != copy[3]:
+                    return result("EXECUTION_RECOVERY_REQUIRED", run_id=run_id)
+                if not (Path(BASE_CONFIG_DIR)/"organization-history"/run_id/"after.dex").is_file():
+                    return result("COPY_EVIDENCE_PENDING", run_id=run_id)
+
             unresolved = conn.execute(
                 """
                 SELECT 1 FROM execution_journal

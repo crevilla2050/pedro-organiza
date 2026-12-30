@@ -695,6 +695,44 @@ def _require_local_organization_request(request: Request):
         )
 
 
+class OrganizationCopyPayload(OrganizationReapprovalPayload):
+    review_token: str
+
+
+def _organization_copy(request, operation, **args):
+    _require_local_organization_request(request)
+    from backend import organization_copy, lock_service
+    try:
+        return getattr(organization_copy, operation)(**args)
+    except lock_service.LockError:
+        return dict(status="busy", state="COORDINATION_BUSY", execution_authorized=False)
+    except (ValueError, RuntimeError, OSError, sqlite3.Error, KeyError, TypeError) as exc:
+        code = str(exc)
+        if not (code.isidentifier() and code.isupper() and len(code) < 80):
+            code = "COPY_CHECK_REQUIRED"
+        return dict(status="error", error=code, execution_authorized=False)
+
+
+@app.post("/startup/organization-copy-review")
+def startup_organization_copy_review(payload: OrganizationReviewPayload, request: Request):
+    return _organization_copy(request, "review", **payload.model_dump())
+
+
+@app.post("/startup/organization-copy")
+def startup_organization_copy(payload: OrganizationCopyPayload, request: Request):
+    return _organization_copy(request, "execute", **payload.model_dump())
+
+
+@app.post("/startup/organization-copy-status")
+def startup_organization_copy_status(payload: OrganizationReviewPayload, request: Request):
+    return _organization_copy(request, "status", **payload.model_dump())
+
+
+@app.post("/startup/organization-copy-finalize")
+def startup_organization_copy_finalize(payload: OrganizationReviewPayload, request: Request):
+    return _organization_copy(request, "status", **payload.model_dump(), finalize=True)
+
+
 @app.post("/startup/organization-reapprove")
 def startup_organization_reapprove(
     payload: OrganizationReapprovalPayload,
