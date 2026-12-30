@@ -1,8 +1,8 @@
-"""Pedro Organiza — Authoritative schema v8."""
+"""Pedro Organiza — Authoritative schema v10."""
 
 from uuid import UUID, uuid4
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 10
 
 EXECUTION_JOURNAL_SQL = """CREATE TABLE execution_journal (
         id INTEGER PRIMARY KEY, plan_hash TEXT NOT NULL, action_id INTEGER NOT NULL,
@@ -13,7 +13,7 @@ EXECUTION_JOURNAL_SQL = """CREATE TABLE execution_journal (
     );"""
 
 
-SCHEMA_SQL = """
+SCHEMA_V8_SQL = """
 CREATE TABLE IF NOT EXISTS files (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         original_path TEXT,
@@ -354,7 +354,31 @@ CREATE INDEX idx_actions_status
 CREATE INDEX idx_genre_mappings_genre
     ON genre_mappings(genre_id);
 """
+ADD_RECEIPT_SQL = "ALTER TABLE pedro_environment ADD COLUMN last_scan_uuid TEXT"
+SCHEMA_V9_SQL = SCHEMA_V8_SQL + ADD_RECEIPT_SQL + ";\n"
+ORGANIZATION_RUNS_SQL = """CREATE TABLE organization_runs (
+  run_uuid TEXT PRIMARY KEY NOT NULL,
+  database_id TEXT NOT NULL,
+  scan_uuid TEXT NOT NULL UNIQUE,
+  proposal_profile TEXT NOT NULL,
+  proposal_sha256 TEXT NOT NULL,
+  before_dex_identity TEXT NOT NULL
+);"""
+ORGANIZATION_OPERATIONS_SQL = """CREATE TABLE organization_operations (
+  operation_uuid TEXT PRIMARY KEY NOT NULL,
+  run_uuid TEXT NOT NULL REFERENCES organization_runs(run_uuid) ON DELETE RESTRICT,
+  ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+  action_id INTEGER NOT NULL UNIQUE REFERENCES actions(id) ON DELETE RESTRICT,
+  UNIQUE(run_uuid, ordinal)
+);"""
+SCHEMA_SQL = SCHEMA_V9_SQL + ORGANIZATION_RUNS_SQL + "\n" + ORGANIZATION_OPERATIONS_SQL + "\n"
+
+
 def initialize_schema(conn):
+    _initialize_schema(conn, SCHEMA_VERSION)
+
+
+def _initialize_schema(conn, version):
     """
     Initialize a new or empty Pedro database.
 
@@ -393,7 +417,8 @@ def initialize_schema(conn):
 
         import sqlite3
 
-        for line in SCHEMA_SQL.splitlines(keepends=True):
+        sql = {8: SCHEMA_V8_SQL, 9: SCHEMA_V9_SQL, 10: SCHEMA_SQL}[version]
+        for line in sql.splitlines(keepends=True):
             statement += line
 
             if sqlite3.complete_statement(statement):
@@ -414,7 +439,7 @@ def initialize_schema(conn):
                 last_update
             )
             VALUES (1, ?, ?, ?, ?)
-        """, (str(uuid4()), SCHEMA_VERSION, now, now))
+        """, (str(uuid4()), version, now, now))
 
         if conn.execute(
             "PRAGMA integrity_check"
@@ -464,6 +489,10 @@ def validate_database_id(value):
 
 
 def validate_schema(conn):
+    return _validate_schema(conn, SCHEMA_VERSION)
+
+
+def _validate_schema(conn, required):
     """
     Validate an existing Pedro database against the authoritative schema.
 
@@ -489,10 +518,10 @@ def validate_schema(conn):
 
     version = rows[0][1]
 
-    if version != SCHEMA_VERSION:
+    if version != required:
         raise RuntimeError(
             f"Unsupported schema version: {version}. "
-            f"Expected: {SCHEMA_VERSION}"
+            f"Expected: {required}"
         )
 
     try:
@@ -505,7 +534,7 @@ def validate_schema(conn):
     reference = sqlite3.connect(":memory:")
 
     try:
-        initialize_schema(reference)
+        _initialize_schema(reference, required)
 
         expected = schema_signature(reference)
         actual = schema_signature(conn)
@@ -519,4 +548,11 @@ def validate_schema(conn):
     finally:
         reference.close()
 
+    if required in (9, 10):
+        receipt = conn.execute("SELECT last_scan_uuid FROM pedro_environment").fetchone()[0]
+        if receipt is not None:
+            try:
+                validate_database_id(receipt)
+            except ValueError as exc:
+                raise RuntimeError("Invalid scan UUID") from exc
     return version

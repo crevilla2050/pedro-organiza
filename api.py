@@ -33,7 +33,7 @@ from typing import List, Literal
 from fastapi import Request
 from fastapi.responses import StreamingResponse
 import mimetypes
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from typing import List, Optional, Literal
 from dotenv import load_dotenv
 
@@ -125,7 +125,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -254,6 +254,42 @@ class InspectTargetPayload(BaseModel):
 
 class StartupRunScanPayload(BaseModel):
     plan: dict
+
+
+class OrganizationReapprovalPayload(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    run_id: str
+    database_id: str
+    scan_uuid: str
+    proposal_sha256: str
+    executor_plan_hash: str
+    approved: StrictBool
+
+
+class OrganizationRestartPayload(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    predecessor_run_id: str
+    plan: dict
+
+
+class OrganizationReviewPayload(BaseModel):
+    model_config = {"extra": "forbid"}
+    run_id: str
+
+
+class OrganizationApprovalPayload(BaseModel):
+    plan: dict
+    run_id: str
+    proposal_identity: dict
+    approved: StrictBool
+
+
+class BrowseDirectoryPayload(BaseModel):
+    purpose: Literal["source", "target", "database"]
+    path: Optional[str] = None
+    filename: Optional[str] = None
 
 # ===================== APPLY: MODELS =====================
 
@@ -621,197 +657,212 @@ def list_files(
 
 # ===================== STARTUP: RUN SCAN =====================
 
-@app.post("/startup/run-scan")
-def startup_run_scan(payload: StartupRunScanPayload):
-    plan = payload.plan
-
-    # ---------- Validate plan ----------
+@app.post("/startup/browse-directory")
+def browse_directory(payload: BrowseDirectoryPayload, request: Request):
+    import ipaddress
+    from backend.directory_browser import browse
+    origin = request.headers.get("origin", "")
+    host = request.headers.get("host", "").lower()
     try:
-        validate_startup_plan(plan)
-    except Exception as e:
-        return {
-            "status": "error",
-            "error": "INVALID_PLAN",
-            "details": str(e),
-        }
-
-    # ---------- Resolve DB from plan and activate it ----------
-
-    db_info = plan.get("database", {})
-    db_path = db_info.get("db_path")
-
-    if not db_path:
-        return {
-            "status": "error",
-            "error": "NO_DB_PATH_IN_PLAN",
-        }
-
-    if not os.path.exists(db_path):
-        return {
-            "status": "error",
-            "error": "ACTIVE_DB_MISSING",
-            "db_path": db_path,
-        }
-
-    # Database activation must follow successful validation.
-    inspection = inspect_pedro_db(db_path)
-
-    if not inspection.get("is_compatible"):
-        return {
-            "status": "error",
-            "error": "INCOMPATIBLE_SCHEMA",
-            "details": inspection.get("error"),
-            "inspection": inspection,
-        }
-
-
-    # ---------- Resolve core fields ----------
-    db = plan["database"]
-    paths = plan["paths"]
-    opts = plan["options"]
-
-    src = paths["source"]
-    lib = paths["target"]
-
-    # ---------- PATCH: revalidate filesystem ----------
-    if not src or not os.path.exists(src):
-        return {"status": "error", "error": "SRC_NOT_FOUND", "src": src}
-
-    if not lib or not os.path.exists(lib):
-        return {"status": "error", "error": "LIB_NOT_FOUND", "lib": lib}
-
-    with_fingerprint = bool(opts.get("with_fingerprint", False))
-    search_covers = bool(opts.get("search_covers", False))
-    dry_run = bool(opts.get("dry_run", True))
-    no_overwrite = bool(opts.get("no_overwrite", True))
-
-    # ---------- Determine run_mode ----------
-    wizard_mode = db.get("mode")
-
-    if wizard_mode == "new":
-        run_mode = "full"
-    elif wizard_mode == "existing":
-        run_mode = "db-update-only" if no_overwrite else "full"
-    else:
-        return {
-            "status": "error",
-            "error": "INVALID_DB_MODE",
-            "mode": wizard_mode,
-        }
-    
-    # Temporary fail-closed protection until scanner integration.
-    if dry_run:
-        return {
-            "status": "error",
-            "error": "DRY_RUN_NOT_AVAILABLE",
-            "details": "The scanner does not yet support read-only dry-run.",
-        }
-
-    if not dry_run:
-        return {
-            "status": "error",
-            "error": "SCANNER_INTEGRATION_PENDING",
-            "details": "Authoritative scanner integration is pending.",
-        }
-
-    if os.path.exists(SCAN_LOCK_PATH):
-        return {
-            "status": "error",
-            "error": "SCAN_ALREADY_RUNNING",
-        }
-
-    open(SCAN_LOCK_PATH, "w").close()
-    
-    if dry_run:
-        try:
-            report = analyze_files(
-                src=src,
-                lib=lib,
-                db_path=db_path,
-                progress=False,
-                with_fingerprint=with_fingerprint,
-                search_covers=search_covers,
-                db_mode=run_mode,
-                # dry_run=True,          # 👈 NEW
-            )
-        except Exception as e:
-            try:
-                os.remove(SCAN_LOCK_PATH)
-            except Exception:
-                pass
-
-            return {
-                "status": "error",
-                "error": "DRY_RUN_FAILED",
-                "details": str(e),
-            }
-
-        # Persist report for download
-        try:
-            save_last_run_plan(plan)
-            save_last_dry_run_report(report)   # 👈 new function
-        except Exception:
-            pass
-
-        try:
-            os.remove(SCAN_LOCK_PATH)
-        except Exception:
-            pass
-
-        return {
-            "status": "ok",
-            "mode": "dry-run",
-            "report": report,     # or omit heavy part and expose via endpoint
-        }
-
-    if os.path.exists(SCAN_LOCK_PATH):
-        return {
-            "status": "error",
-            "error": "SCAN_ALREADY_RUNNING",
-        }
-    
-    open(SCAN_LOCK_PATH, "w").close()
-
-    # ---------- Run scan ----------
+        local_client = request.client is not None and ipaddress.ip_address(request.client.host).is_loopback
+    except ValueError:
+        local_client = False
+    if not local_client or origin not in ("http://127.0.0.1:5173", "http://localhost:5173") or host not in ("127.0.0.1:8000", "localhost:8000"):
+        raise HTTPException(status_code=403, detail="BROWSE_FORBIDDEN")
     try:
-        analyze_files(
-            src=src,
-            lib=lib,
-            db_path=db_path,
-            progress=False,
-            with_fingerprint=with_fingerprint,
-            search_covers=search_covers,
-            db_mode=run_mode,
+        return browse(payload.purpose, payload.path, payload.filename)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail="BROWSE_INVALID_OR_UNAVAILABLE") from exc
+
+
+def _require_local_organization_request(request: Request):
+    """Restrict organization operations to the local workstation."""
+    if (
+        not request.client
+        or request.client.host not in ("127.0.0.1", "::1")
+        or request.headers.get("origin") not in (
+            "http://127.0.0.1:5173",
+            "http://localhost:5173",
+        )
+        or request.headers.get("host", "") not in (
+            "127.0.0.1:8000",
+            "localhost:8000",
+        )
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="ORGANIZATION_FORBIDDEN",
         )
 
-    except Exception as e:
-        return {
-            "status": "error",
-            "error": "SCAN_FAILED",
-            "details": str(e),
-        }
-    finally:
-        try:
-            os.remove(SCAN_LOCK_PATH)
-        except Exception:
-            pass
 
-    # ---------- PATCH: persist last run plan ----------
+@app.post("/startup/organization-reapprove")
+def startup_organization_reapprove(
+    payload: OrganizationReapprovalPayload,
+    request: Request,
+):
+    _require_local_organization_request(request)
+
+    from backend.organization_recovery import approve_active_recovered
+    from backend.lock_service import LockError
+
     try:
-        save_last_run_plan(plan)
-    except Exception as e:
+        return approve_active_recovered(
+            payload.run_id,
+            expected_database_id=payload.database_id,
+            expected_scan_uuid=payload.scan_uuid,
+            expected_proposal_sha256=payload.proposal_sha256,
+            expected_executor_plan_hash=payload.executor_plan_hash,
+            explicitly_approved=payload.approved,
+        )
+    except LockError:
+        return {
+            "status": "busy",
+            "state": "COORDINATION_BUSY",
+            "execution_authorized": False,
+        }
+    except (ValueError, RuntimeError, OSError, sqlite3.Error):
         return {
             "status": "error",
-            "error": "CANNOT_SAVE_LAST_RUN_PLAN",
-            "details": str(e),
+            "error": "RECOVERY_APPROVAL_FAILED",
+            "execution_authorized": False,
         }
 
-    return {
-        "status": "ok",
-        "mode": "real",
-        "db_path": db_path,
-        "db_mode": run_mode,
-    }
+
+@app.post("/startup/organization-review")
+def startup_organization_review(
+    payload: OrganizationReviewPayload,
+    request: Request,
+):
+    _require_local_organization_request(request)
+
+    from backend.organization_recovery import discover_active_run
+    from backend.lock_service import LockError
+
+    try:
+        return {
+            "status": "ok",
+            **discover_active_run(review_run_id=payload.run_id),
+        }
+    except LockError:
+        return {
+            "status": "busy",
+            "state": "COORDINATION_BUSY",
+            "execution_authorized": False,
+        }
+    except (ValueError, RuntimeError, OSError, sqlite3.Error):
+        return {
+            "status": "error",
+            "error": "RECOVERY_REVIEW_FAILED",
+            "execution_authorized": False,
+        }
+
+
+@app.post("/startup/organization-status")
+def startup_organization_status(request: Request):
+    _require_local_organization_request(request)
+
+    from backend.organization_recovery import discover_active_run
+    from backend.lock_service import LockError
+
+    try:
+        return {
+            "status": "ok",
+            **discover_active_run(),
+        }
+    except LockError:
+        return {
+            "status": "busy",
+            "state": "COORDINATION_BUSY",
+            "execution_authorized": False,
+        }
+    except (ValueError, RuntimeError, OSError, sqlite3.Error):
+        return {
+            "status": "error",
+            "error": "RECOVERY_INSPECTION_FAILED",
+            "execution_authorized": False,
+        }
+
+
+@app.post("/startup/organization-restart")
+def startup_organization_restart(
+    payload: OrganizationRestartPayload,
+    request: Request,
+):
+    _require_local_organization_request(request)
+
+    from backend.workstation_organization import preview
+    from backend.lock_service import LockError
+
+    try:
+        return preview(
+            payload.plan,
+            predecessor_run_id=payload.predecessor_run_id,
+            require_active_restart=True,
+        )
+    except LockError:
+        return {
+            "status": "busy",
+            "state": "COORDINATION_BUSY",
+            "execution_authorized": False,
+        }
+    except (
+        ValueError, RuntimeError, OSError,
+        sqlite3.Error, KeyError, TypeError,
+    ):
+        return {
+            "status": "error",
+            "error": "RESTART_PREVIEW_FAILED",
+            "execution_authorized": False,
+        }
+
+
+@app.post("/startup/organization-preview")
+def startup_organization_preview(payload: StartupRunScanPayload, request: Request):
+    _require_local_organization_request(request)
+    from backend.workstation_organization import preview
+    from backend.lock_service import LockError
+    try:
+        return preview(payload.plan)
+    except LockError:
+        return {"status":"error","error":"SCAN_ALREADY_RUNNING"}
+    except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+        return {"status":"error","error":"SCAN_FAILED","details":str(exc)}
+
+
+@app.post("/startup/organization-approve")
+def startup_organization_approve(payload: OrganizationApprovalPayload, request: Request):
+    _require_local_organization_request(request)
+    from backend.workstation_organization import approve
+    from backend.lock_service import LockError
+    try:
+        return approve(
+            payload.plan,
+            payload.run_id,
+            payload.proposal_identity,
+            payload.approved,
+            require_active_restart=True,
+        )
+    except LockError:
+        return {"status":"error","error":"SCAN_ALREADY_RUNNING"}
+    except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+        return {"status":"error","error":"SCAN_FAILED","details":str(exc)}
+
+
+@app.post("/startup/run-scan")
+def startup_run_scan(payload: StartupRunScanPayload):
+    from backend.workstation_scan import preview, apply
+    from backend.lock_service import LockError
+    try:
+        opts = payload.plan.get("options", {})
+        if opts.get("organization_mode") == "PREPARE_COPY":
+            raise ValueError("USE_ORGANIZATION_REVIEW")
+        if opts.get("dry_run", True):
+            return preview(payload.plan)
+        return apply(payload.plan, opts.get("review_hash"))
+    except LockError:
+        return {"status": "error", "error": "SCAN_ALREADY_RUNNING"}
+    except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+        return {"status": "error", "error": "SCAN_FAILED", "details": str(exc)}
 
 
 # ===================== STARTUP: LAST RUN PLAN =====================
@@ -1330,6 +1381,9 @@ def startup_rescan_db(payload: StartupRescanPayload):
 
 @app.post("/startup/set-database")
 def startup_set_database(payload: StartupActivatePayload):
+    from backend import db_state, lock_service
+    from pathlib import Path
+    import sqlite3
 
     db_path = payload.db_path
 
@@ -1339,38 +1393,83 @@ def startup_set_database(payload: StartupActivatePayload):
             "error": "NO_DB_PATH_PROVIDED",
         }
 
-    if not os.path.exists(db_path):
-        return {
-            "status": "error",
-            "error": "DB_FILE_NOT_FOUND",
-            "db_path": db_path,
-        }
-
-    # Validate Pedro DB
     try:
-        info = inspect_pedro_db(db_path)
-    except Exception as e:
+        with db_state.selection_lock():
+            candidate = Path(db_path).expanduser()
+
+            if candidate.is_symlink():
+                return {
+                    "status": "error",
+                    "error": "UNSAFE_DATABASE_PATH",
+                }
+
+            if not candidate.is_file():
+                return {
+                    "status": "error",
+                    "error": "DB_FILE_NOT_FOUND",
+                    "db_path": db_path,
+                }
+
+            resolved = candidate.resolve(strict=True)
+            before = resolved.stat()
+
+            try:
+                info = inspect_pedro_db(str(resolved))
+            except (RuntimeError, OSError, sqlite3.Error, ValueError):
+                return {
+                    "status": "error",
+                    "error": "INSPECTION_FAILED",
+                }
+
+            if not info.get("is_pedro_db"):
+                return {
+                    "status": "error",
+                    "error": "NOT_PEDRO_DB",
+                    "inspection": info,
+                }
+
+            after = resolved.stat()
+
+            if (
+                before.st_dev, before.st_ino
+            ) != (
+                after.st_dev, after.st_ino
+            ):
+                return {
+                    "status": "error",
+                    "error": "DATABASE_IDENTITY_CHANGED",
+                }
+
+            activated = db_state._activate_locked(str(resolved))
+
+            return {
+                "status": "ok",
+                "db_path": activated,
+                "inspection": info,
+            }
+
+    except lock_service.LockError:
         return {
             "status": "error",
-            "error": "INSPECTION_FAILED",
-            "details": str(e),
+            "error": "DATABASE_COORDINATION_UNAVAILABLE",
         }
 
-    if not info.get("is_pedro_db"):
+    except (RuntimeError, OSError, sqlite3.Error, ValueError) as exc:
+        known = {
+            "SCAN_RECOVERY_REQUIRED",
+            "ACTIVE_SELECTION_CHANGED",
+            "ACTIVE_SELECTION_VERIFY_FAILED",
+            "DATABASE_IDENTITY_CHANGED",
+            "UNSAFE_DATABASE_PATH",
+            "UNSAFE_ACTIVE_SELECTION",
+        }
+
         return {
             "status": "error",
-            "error": "NOT_PEDRO_DB",
-            "inspection": info,
+            "error": str(exc) if str(exc) in known
+                     else "DATABASE_ACTIVATION_FAILED",
         }
 
-    # ✅ Persist active database (cross-process, cross-platform)
-    set_active_db(db_path)
-
-    return {
-        "status": "ok",
-        "db_path": db_path,
-        "inspection": info,
-    }
 
 @app.get("/side-panel/genres")
 def side_panel_genres(

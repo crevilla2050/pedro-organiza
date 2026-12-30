@@ -38,7 +38,7 @@ def _migrate_runtime_dir():
         return new_dir
 
     # Case 3 — fresh install
-    new_dir.mkdir(parents=True, exist_ok=True)
+    new_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     return new_dir
 
 BASE_CONFIG_DIR = _migrate_runtime_dir()
@@ -73,9 +73,15 @@ DIAGNOSTICS_DIR = ensure_dir(
     os.path.join(BASE_CONFIG_DIR, "diagnostics")
 )
 
+def ensure_private_lock_dir(path):
+    # Existing permissions require explicit review, not silent modification.
+    Path(path).mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
 # OS-safe temp file
 SCAN_LOCK_PATH = os.path.join(
-    ensure_dir(os.path.join(BASE_CONFIG_DIR, "locks")),
+    ensure_private_lock_dir(os.path.join(BASE_CONFIG_DIR, "locks")),
     "scan.lock"
 )
 

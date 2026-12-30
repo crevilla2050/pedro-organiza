@@ -66,10 +66,12 @@ def main():
     test_parser.add_argument("--only")
     test_parser.add_argument("--fail-fast", action="store_true")
 
-    subparsers.add_parser(
-        "migrate",
-        help="Validate database schema compatibility"
-    )
+    migration = subparsers.add_parser("migrate", help="Validate catalog schema")
+    migration_options = migration.add_mutually_exclusive_group()
+    migration_options.add_argument("--upgrade-v8", action="store_true",
+                                   help="Explicitly upgrade the active v8 catalog to v9")
+    migration_options.add_argument("--upgrade-v9", action="store_true",
+                                   help="Explicitly upgrade the active v9 catalog to v10")
 
     subparsers.add_parser(
         "doctor",
@@ -277,7 +279,25 @@ def main():
 
 
     # ---------------- Parse args ----------------
+    recovery = subparsers.add_parser("recover-scan", help="Complete a verified pending scan")
+    recovery.add_argument("--confirm", required=True, metavar="SCAN_UUID")
+    recovery.add_argument(
+        "--ack-rollback",
+        action="store_true",
+        help="Acknowledge a verified uncommitted scan and permit retry"
+    )
     args = parser.parse_args()
+    if args.command == "recover-scan":
+        from backend.scan_receipt import finish, acknowledge_rollback
+        try:
+            if args.ack_rollback:
+                print(json.dumps(acknowledge_rollback(args.confirm)))
+            else:
+                print(finish(args.confirm))
+            return 0
+        except (RuntimeError, ValueError, OSError, sqlite3.Error, KeyError, TypeError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     if args.command == "dennis":
         from backend.dennis_bridge import DennisCLI, DennisError, generic_plan
         from backend.preview_service import build_execution_plan
@@ -680,6 +700,11 @@ def main():
         from backend.db_migrations import run_migrations
 
         try:
+            if args.upgrade_v8 or args.upgrade_v9:
+                from backend.db_migrations import upgrade_catalog
+                source_version = 8 if args.upgrade_v8 else 9
+                print(f"Schema upgraded: version {upgrade_catalog(db_path, from_version=source_version)}")
+                return 0
             conn = sqlite3.connect(
                 Path(db_path).resolve().as_uri() + "?mode=ro",
                 uri=True,

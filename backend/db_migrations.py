@@ -390,3 +390,75 @@ def run_migrations(conn, verbose=True):
         print("[Pedro] Schema validated; no migration required")
 
     return version
+
+
+def migrate_8_to_9(conn):
+    from backend.db_schema import ADD_RECEIPT_SQL, _validate_schema
+    if conn.in_transaction:
+        raise RuntimeError("Migration requires a clean connection")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _validate_schema(conn, 8)
+        conn.execute(ADD_RECEIPT_SQL)
+        conn.execute("UPDATE pedro_environment SET schema_version=9 WHERE id=1")
+        conn.execute("INSERT INTO migration_history(from_version,to_version,applied_at) VALUES(8,9,?)",
+                     (utcnow(),))
+        _validate_schema(conn, 9)
+        if (conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
+                or conn.execute("PRAGMA foreign_key_check").fetchone()):
+            raise RuntimeError("Catalog integrity check failed")
+        conn.commit()
+        return 9
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def migrate_9_to_10(conn):
+    """Explicit, transactional upgrade; never auto-execute during startup."""
+    from backend.db_schema import ORGANIZATION_RUNS_SQL, ORGANIZATION_OPERATIONS_SQL, _validate_schema
+    if conn.in_transaction:
+        raise RuntimeError("Migration requires a clean connection")
+    conn.execute("PRAGMA foreign_keys=ON")
+    if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+        raise RuntimeError("Foreign keys unavailable")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _validate_schema(conn, 9)
+        conn.execute(ORGANIZATION_RUNS_SQL)
+        conn.execute(ORGANIZATION_OPERATIONS_SQL)
+        if conn.execute("UPDATE pedro_environment SET schema_version=10 WHERE id=1 AND schema_version=9").rowcount != 1:
+            raise RuntimeError("Catalog version changed")
+        conn.execute("INSERT INTO migration_history(from_version,to_version,applied_at) VALUES(9,10,?)", (utcnow(),))
+        _validate_schema(conn, 10)
+        if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok" or conn.execute("PRAGMA foreign_key_check").fetchone():
+            raise RuntimeError("Catalog integrity check failed")
+        conn.commit()
+        return 10
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def upgrade_catalog(path, *, from_version=8):
+    from contextlib import closing
+    from pathlib import Path
+    import sqlite3
+    from backend.lock_service import acquire_lock, release_lock
+    from backend.scan_receipt import require_clear
+    lock = acquire_lock("apply")
+    try:
+        require_clear()
+        uri = Path(path).resolve(strict=True).as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            version = conn.execute("SELECT schema_version FROM pedro_environment WHERE id=1").fetchone()
+            if not version:
+                raise RuntimeError("Missing catalog version")
+            if from_version not in (8, 9) or version[0] != from_version:
+                raise RuntimeError("Catalog version does not match explicit upgrade request")
+            if from_version == 8:
+                return migrate_8_to_9(conn)
+            return migrate_9_to_10(conn)
+    finally:
+        release_lock(lock)

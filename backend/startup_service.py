@@ -221,23 +221,16 @@ def dry_run_migration(db_path: str) -> Dict[str, Any]:
 # -------------------------------------------------
 
 def activate_pedro_db(db_path: str) -> Dict[str, Any]:
-    """Initialize or validate a database before making it active."""
-    if not db_path:
-        raise RuntimeError("NO_PATH_PROVIDED")
+    """Initialize or validate and activate under coordinated locks."""
+    from backend.db_state import initialize_and_activate
 
-    resolved = str(Path(db_path).resolve())
-
-    conn = create_db(resolved)
-    conn.close()
-
-    from backend.db_state import set_active_db
-
-    set_active_db(resolved)
+    resolved = initialize_and_activate(db_path)
 
     return {
         "status": "ok",
         "active_db_path": resolved,
     }
+
 
 # -------------------------------------------------
 # 4. Rescan DB (re-ingest tags / normalize / etc.)

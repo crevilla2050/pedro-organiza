@@ -2,6 +2,147 @@
 Pedro follows semantic versioning.
 Breaking changes will always be clearly documented.
 
+## [0.8.7] — Catalog ingestion, organization planning and recovery
+
+Pedro Core introduces a structured workflow for inspecting music
+libraries, reviewing organization proposals and recovering interrupted
+catalog operations.
+
+The startup workflow follows a preview-first approach. Users can
+inspect proposed changes before approving catalog ingestion.
+
+### Added
+
+#### Catalog ingestion
+
+- Dedicated catalog-only ingestion workflow.
+- Dry-run previews before catalog ingestion.
+- Source inventory verification against reviewed file contents.
+- Catalog-bound scan identities and persistent scan receipts.
+- Explicit recovery of interrupted scan transactions through
+  `pedro recover-scan`.
+- Read-only catalog inspection and active catalog selection.
+- Directory browsing support for local graphical clients.
+- Automatic database filename proposals and availability checks.
+
+#### Organization planning
+
+- Preview of proposed source and destination paths.
+- Destination collision detection and storage capacity checks.
+- Stable operation identifiers across proposal and ingestion.
+- Transactional correspondence between approved operations,
+  catalog recordings and executor actions.
+- Verification of the resulting execution plan against the
+  approved proposal.
+- Local organization history and verification evidence.
+
+#### Dennis integration
+
+- Portable organization proposals using the Dennis plan format.
+- Before DEX artifacts containing reviewed organization proposals.
+- Verification of packaged proposal identities and contents.
+- Proposal lineage for replacement and restarted workflows.
+
+Organization proposal artifacts are unsigned local evidence.
+Possession of an artifact does not grant execution authority.
+
+#### Recovery and restart
+
+- Discovery of pending organization runs for the active catalog.
+- Read-only inspection of interrupted workflows.
+- Revalidation of source files, destination paths, catalog identity
+  and stored organization mappings.
+- Review and explicit reapproval of eligible recovered proposals.
+- Restart of eligible workflows with a new proposal and run identity.
+- Transactional supersession of eligible previous proposals.
+- Protection against replay and silent reauthorization.
+
+### Changed
+
+- Database schema updated to version 10.
+- Added persistent scan identity tracking.
+- Added organization run and operation mapping tables.
+- Strengthened coordination between scanning and execution locks.
+- Improved filesystem validation and reserved-directory handling.
+- Improved isolation of application configuration and runtime state.
+- Raised the minimum supported Python version to 3.11.
+
+### Execution safeguards
+
+The new startup organization workflow prepares and verifies Copy
+proposals. Physical Copy and Move execution remain disabled in
+this workflow.
+
+Approving a proposal or recovering a catalog does not authorize
+physical file operations. Bound actions remain excluded from the
+normal pending execution queue.
+
+Existing independent CLI execution workflows retain their own
+authorization requirements and filesystem constraints.
+
+### Compatibility and upgrade notes
+
+Pedro Organiza remains in beta. Before version 1.0.0, database
+schemas, interfaces and file formats may change between releases.
+Backward compatibility is not guaranteed during this period.
+
+- Preserve existing catalogs before upgrading.
+- Stop running Pedro instances before changing installations.
+- Schema version 10 is required by this release.
+- Older Pedro versions may reject catalogs created or upgraded
+  by this release.
+- Explicit migration functions are available for selected schema
+  transitions. Startup does not automatically upgrade legacy catalogs.
+- Rebuilding a catalog from the original music library may be required.
+- Rebuilding a catalog may lose catalog-only information, including
+  manually curated playlists and metadata edits.
+
+Keep the original catalog and its corresponding Pedro installation
+available until the new installation has been verified.
+
+Dennis-dependent organization features require a compatible,
+separately configured Dennis installation.
+
+### Platform notes
+
+Development and qualification for this release target Linux.
+Filesystem operations remain subject to the documented platform,
+permission, locking and exclusive-writer requirements.
+
+---
+
+## [0.8.6] — Persistent Mixtapes
+
+Pedro Core introduces persistent, catalog-bound Mixtapes for
+organizing and playing ordered selections of recordings.
+
+### Added
+
+- Persistent Mixtapes stored using the existing playlist tables.
+- Named Mixtapes with descriptions and ordered recording entries.
+- Mixtape management through the CLI.
+- Catalog-bound Mixtape API endpoints.
+- Playback of stored Mixtapes through the CLI.
+- Validation of Mixtape metadata, recording references and positions.
+- Regression coverage for persistence, API operations and playback.
+- Mixtape documentation in `docs/mixtapes.md`.
+
+### Design
+
+Mixtapes reference recordings in the active catalog. A recording
+can participate in multiple Mixtapes without requiring additional
+physical copies of the audio file.
+
+Mixtape editing changes the logical selection and playback order
+while preserving the underlying music files.
+
+### Compatibility
+
+Mixtapes use the existing playlist storage model and require
+no dedicated schema upgrade for this release.
+
+---
+
 ## [0.8.5] — File operations
 
 - Preview and explicitly approve plans before executing supported file operations.

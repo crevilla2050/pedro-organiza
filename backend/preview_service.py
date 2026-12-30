@@ -8,7 +8,7 @@ from backend.db_state import get_active_db
 from backend.playlists.resolver import get_database_identity
 
 
-def build_execution_plan(db_path, authorized_roots, limit=None, archive_root=None, quarantine_root=None):
+def build_execution_plan(db_path, authorized_roots, limit=None, archive_root=None, quarantine_root=None, binding_run_uuid=None):
     """Create a read-only snapshot; its hash is not execution authorization."""
     db = Path(db_path)
     if not db.is_absolute() or not db.is_file():
@@ -41,8 +41,18 @@ def build_execution_plan(db_path, authorized_roots, limit=None, archive_root=Non
             database_id = get_database_identity(conn)
         except sqlite3.Error as exc:
             raise RuntimeError("INVALID_DATABASE_IDENTITY") from exc
-        query = "SELECT id, file_id, action, src_path, dst_path FROM actions WHERE status='pending' ORDER BY id"
-        rows = conn.execute(query + (" LIMIT ?" if limit else ""), (limit,) if limit else ()).fetchall()
+        if binding_run_uuid is None:
+            query = "SELECT id, file_id, action, src_path, dst_path FROM actions WHERE status='pending' ORDER BY id"
+            rows = conn.execute(query + (" LIMIT ?" if limit else ""), (limit,) if limit else ()).fetchall()
+        else:
+            from backend.db_schema import validate_database_id
+            validate_database_id(binding_run_uuid)
+            if limit is not None or archive_root is not None or quarantine_root is not None:
+                raise RuntimeError("INVALID_BOUND_PREVIEW")
+            count = conn.execute("SELECT count(*) FROM organization_operations WHERE run_uuid=?", (binding_run_uuid,)).fetchone()[0]
+            rows = conn.execute("SELECT a.id,a.file_id,a.action,a.src_path,a.dst_path FROM organization_operations o JOIN actions a ON a.id=o.action_id WHERE o.run_uuid=? AND a.status='binding_pending' ORDER BY o.ordinal", (binding_run_uuid,)).fetchall()
+            if not count or len(rows) != count:
+                raise RuntimeError("BOUND_PLAN_INCOMPLETE")
         file_columns = {
             r[1] for r in conn.execute("PRAGMA table_info(files)")
         }

@@ -19,7 +19,7 @@ def validate_startup_plan(plan: dict):
     if not paths.get("source"):
         raise ValueError("SOURCE_PATH_MISSING")
 
-    if not paths.get("target"):
+    if not paths.get("target") and plan.get("options", {}).get("organization_mode") != "CATALOG_ONLY":
         raise ValueError("TARGET_PATH_MISSING")
 
     # Enforce your invariant:

@@ -167,7 +167,7 @@ Make sure to check:
 ## 2. Clone Pedro
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/pedro-organiza.git
+git clone https://github.com/crevilla2050/pedro-organiza.git
 cd pedro-organiza
 ```
 🚀 One-Command Install (Recommended)

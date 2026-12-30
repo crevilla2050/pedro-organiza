@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pedro-organiza"
-version = "0.8.6"
-requires-python = ">=3.10"
+version = "0.8.7"
+requires-python = ">=3.11"
 
 dependencies = [
     "pydantic>=2.0",
@@ -33,7 +33,7 @@ backend = ["config.json", "i18n/*.json"]
 
 [tool.ruff]
 line-length = 88
-target-version = "py310"
+target-version = "py311"
 exclude = ["build", "dist", ".venv", "__pycache__"]
 
 

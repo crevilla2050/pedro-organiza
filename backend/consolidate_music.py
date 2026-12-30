@@ -121,22 +121,12 @@ def _update_env(key, value):
 
 
 def resolve_env_path(key, cli_value=None):
-    """
-    Resolve a path from environment or CLI and persist to `.env`.
-
-    If a `cli_value` is provided we convert it to an absolute path,
-    update `.env` so future runs remember it, and return the absolute
-    path. Otherwise we look for the environment variable `key`. If
-    neither is present a RuntimeError is raised with a message key
-    that higher-level code can interpret for i18n or user feedback.
-    """
+    """Resolve a CLI or environment path without persisting it."""
 
     load_dotenv(override=False)
 
     if cli_value:
-        value = os.path.abspath(cli_value)
-        _update_env(key, value)
-        return value
+        return os.path.abspath(cli_value)
 
     value = os.getenv(key)
     if value:
@@ -160,8 +150,7 @@ def resolve_database_path(cli_value=None):
     - Prefer `cli_value` over the `MUSIC_DB` environment variable.
     - If a relative path (parent == '.') is provided we place the
       DB file under `databases/` to keep runtime artifacts together.
-    - Persist the resolved absolute path back into `.env` so future
-      CLI invocations use the same DB.
+    - Resolve the path without modifying environment configuration.
     """
 
     DATABASES_DIR.mkdir(exist_ok=True)
@@ -181,7 +170,6 @@ def resolve_database_path(cli_value=None):
         p = DATABASES_DIR / p
 
     p = p.resolve()
-    _update_env("MUSIC_DB", str(p))
     return str(p)
 
 # ================= UTILITIES =================
@@ -529,7 +517,7 @@ def create_db(db_path):
 
 # ================= FINGERPRINT =================
 
-def compute_fingerprint(path: Path):
+def compute_fingerprint(path: Path, *, snapshot_fd=None):
     """Compute an audio fingerprint using Chromaprint/ffmpeg.
 
     Steps:
@@ -564,6 +552,7 @@ def compute_fingerprint(path: Path):
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            **({} if snapshot_fd is None else {"pass_fds": (snapshot_fd,)}),
             check=True
         )
 
@@ -690,6 +679,11 @@ def analyze_files(
     no_overwrite=False,
     lifecycle_state="ANALYZED",
     create_actions=True,
+    precommit_check=None,
+    approved_files=None,
+    file_check=None,
+    reviewed_rows=None,
+    prepare_receipt=None,
 ):
     from backend.reserved_paths import is_reserved
     if src and is_reserved(src):
@@ -703,6 +697,8 @@ def analyze_files(
 
     lock = acquire_lock("apply")
     try:
+        from backend.scan_receipt import require_clear
+        require_clear()
         conn = create_db(db_path)
         try:
             c = conn.cursor()
@@ -749,17 +745,33 @@ def analyze_files(
                 raise RuntimeError("src must be provided for db_mode = " + db_mode)
 
             from backend.reserved_paths import walk_library
-            audio_list = [p for p in walk_library(src) if is_audio_file(p)]
+            audio_list = ([p for p in walk_library(src) if is_audio_file(p)]
+                          if approved_files is None else list(approved_files))
             log({"key": MSG_FOUND_AUDIO_FILES, "params": {"count": len(audio_list)}})
 
             for p in maybe_progress(audio_list, "Analyzing", progress):
-                meta = extract_tags(p)
-
-                sha = sha256_file(p) if db_mode != "db-update-only" else None
-                fp = compute_fingerprint(p) if (with_fingerprint and db_mode == "full") else None
+                if reviewed_rows is not None:
+                    from backend.reviewed_track import reviewed_track
+                    reviewed = reviewed_rows[str(p)]
+                    with reviewed_track(p, reviewed) as (snapshot, fd):
+                        sha = sha256_file(snapshot)
+                        if sha != reviewed['sha256']:
+                            raise ValueError('SOURCE_CHANGED_DURING_SCAN')
+                        meta = extract_tags(snapshot)
+                        meta["orig_name"] = p.stem
+                        fp = compute_fingerprint(snapshot, snapshot_fd=fd) if with_fingerprint else None
+                        detected_container = detect_container_from_header(str(snapshot))
+                        size = reviewed['size']
+                else:
+                    meta = extract_tags(p)
+                    sha = sha256_file(p) if db_mode != "db-update-only" else None
+                    fp = compute_fingerprint(p) if (with_fingerprint and db_mode == "full") else None
+                    detected_container = detect_container_from_header(str(p))
+                    size = p.stat().st_size
+                if file_check is not None:
+                    file_check(p, sha)
                 rec = recommended_path_for(lib, meta, p.suffix) if db_mode == "full" else None
                 now = utcnow()
-                detected_container = detect_container_from_header(str(p))
 
                 row = c.execute(
                     "SELECT id, lifecycle_state FROM files WHERE original_path=? AND bool_exists=1",
@@ -793,7 +805,7 @@ def analyze_files(
                 insert_values = (
                     str(p),
                     sha,
-                    p.stat().st_size,
+                    size,
                     meta["artist"],
                     meta["album_artist"],
                     meta["album"],
@@ -859,10 +871,23 @@ def analyze_files(
                     """, (file_id,)).fetchone()
                     # ingest_album_art_for_file(...)
 
+            if precommit_check is not None:
+                precommit_check()
+
             # ---------------- FINALIZE SCAN ----------------
             if library_id:
                 finalize_scan(conn, library_id, scan_started_at)
 
+            if db_mode == "full":
+                from uuid import uuid4
+                scan_uuid = str(uuid4())
+                if not conn.in_transaction:
+                    raise RuntimeError("Missing ingestion transaction")
+                if prepare_receipt is not None:
+                    prepare_receipt(conn, scan_uuid)
+                if c.execute("UPDATE pedro_environment SET last_scan_uuid=? WHERE id=1",
+                             (scan_uuid,)).rowcount != 1:
+                    raise RuntimeError("Missing catalog singleton")
             conn.commit()
             log(MSG_ANALYSIS_COMPLETE)
         except BaseException:
